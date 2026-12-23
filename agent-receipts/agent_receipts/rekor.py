@@ -43,7 +43,8 @@ def proposed_entry(close_record: dict, signer) -> dict:
 
 
 def _close(path) -> dict:
-    lines = [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()]
+    raw_lines = Path(path).read_text(encoding="utf-8").split("\n")
+    lines = [json.loads(ln[:-1] if ln.endswith("\r") else ln) for ln in raw_lines if ln.strip(" \t\r")]
     if not lines or lines[-1].get("type") != "close":
         raise ValueError("receipt has no close record; close() it before anchoring")
     return lines[-1]

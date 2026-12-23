@@ -3,12 +3,28 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
 from . import ed25519
-from .canon import body, record_hash, sha256_json
+from .canon import body, canonical, record_hash, sha256_json
+
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+_HEX128 = re.compile(r"^[0-9a-fA-F]{128}$")
+
+
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL strictly on LF/CRLF so Unicode line separators (U+2028/U+2029/U+0085) inside strings stay intact."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
 
 FORMAT = "agent-receipts/0"
 FAILURES = ("malformed", "bad_signature", "untrusted_key", "chain_broken", "sequence", "session_mismatch", "unclosed",
@@ -74,28 +90,45 @@ class Report:
 
 def _read(path: Path, report: Report) -> list:
     """Return [(line_no, record_or_None)]."""
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError as e:
+        report.add("malformed", 1, None, f"not UTF-8: {e.reason}")
+        return [(1, None)]
     out = []
-    for i, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not raw.strip():
+    for i, raw in enumerate(_split_jsonl_lines(text), 1):
+        if not raw.strip(" \t\r"):
             continue
         try:
-            rec = json.loads(raw)
-        except json.JSONDecodeError as e:
-            report.add("malformed", i, None, f"not JSON: {e.msg}")
+            rec = json.loads(raw, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as e:
+            report.add("malformed", i, None, f"not JSON: {getattr(e, 'msg', str(e))}")
             out.append((i, None))
             continue
         if not isinstance(rec, dict):
             report.add("malformed", i, None, "record is not an object")
             out.append((i, None))
             continue
+        try:
+            canonical(rec)
+        except (TypeError, ValueError) as e:
+            seq = rec.get("seq") if type(rec.get("seq")) is int else None
+            report.add("malformed", i, seq, f"non-canonical JSON value: {e}")
+            out.append((i, None))
+            continue
         need = dict(_COMMON, **_BY_TYPE.get(rec.get("type"), {}))
-        bad = [k for k, t in need.items() if not isinstance(rec.get(k), t) or isinstance(rec.get(k), bool) and t is int]
+        bad = [k for k, t in need.items() if not isinstance(rec.get(k), t) or (isinstance(rec.get(k), bool) and t is not bool)]
         if rec.get("type") not in _BY_TYPE:
             bad.append("type")
         if "prev" not in rec or not (rec["prev"] is None or isinstance(rec["prev"], str)):
             bad.append("prev")
+        if rec.get("type") == "call":
+            if isinstance(rec.get("sources"), list) and not all(isinstance(s, str) for s in rec["sources"]):
+                bad.append("sources")
+            if isinstance(rec.get("derived_from"), list) and not all(type(s) is int for s in rec["derived_from"]):
+                bad.append("derived_from")
         if bad:
-            report.add("malformed", i, rec.get("seq") if isinstance(rec.get("seq"), int) else None,
+            report.add("malformed", i, rec.get("seq") if type(rec.get("seq")) is int else None,
                        "missing or wrong type: " + ", ".join(sorted(set(bad))))
             out.append((i, None))
             continue
@@ -104,8 +137,11 @@ def _read(path: Path, report: Report) -> list:
 
 
 def _sig_ok(rec: dict) -> bool:
+    key, sig = rec["key"], rec["sig"]
+    if not _HEX64.fullmatch(key) or not _HEX128.fullmatch(sig):
+        return False
     try:
-        return ed25519.verify(bytes.fromhex(rec["key"]), body(rec), bytes.fromhex(rec["sig"]))
+        return ed25519.verify(bytes.fromhex(key), body(rec), bytes.fromhex(sig))
     except ValueError:
         return False
 
@@ -162,6 +198,8 @@ def verify(path, *, trusted: dict | None = None, anchor: str | None = None, revo
             report.add("sequence", ln, seq, f"seq {seq} at position {idx}")
         if r["type"] == "open" and idx > 0:
             report.add("sequence", ln, seq, "open record after the start")
+        if r["type"] == "close" and idx != len(rows) - 1:
+            report.add("sequence", ln, seq, "close record before the end")
         if idx == 0:
             if r["prev"] is not None:
                 report.add("chain_broken", ln, seq, "first record has a prev")
@@ -235,8 +273,10 @@ def _replay_plan(path, tools):
     """Yield (seq, record, fn) for calls to re-run; record skipped calls in the report."""
     rr = ReplayReport()
     todo = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        r = json.loads(line)
+    for line in _split_jsonl_lines(Path(path).read_text(encoding="utf-8")):
+        if not line.strip(" \t\r"):
+            continue
+        r = json.loads(line, parse_constant=_reject_json_constant)
         if r.get("type") != "call":
             continue
         seq = r["seq"]
