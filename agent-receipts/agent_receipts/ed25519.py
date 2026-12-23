@@ -50,6 +50,32 @@ _Bx = _xrecover(_By, 0)
 _B = (_Bx, _By, 1, _Bx * _By % _p)   # extended coordinates (X, Y, Z, T)
 _ZERO = (0, 1, 1, 0)
 
+# The 8 canonical encodings of the Ed25519 8-torsion (small-order) subgroup.
+# No honest Ed25519 key (a * B) or nonce point (r * B, r != 0 mod L) lies here.
+_SMALL_ORDER = frozenset(bytes.fromhex(h) for h in (
+    "0100000000000000000000000000000000000000000000000000000000000000",  # order 1
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",  # order 2
+    "0000000000000000000000000000000000000000000000000000000000000000",  # order 4
+    "0000000000000000000000000000000000000000000000000000000000000080",  # order 4
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",  # order 8
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",  # order 8
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",  # order 8
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",  # order 8
+))
+
+
+def is_weak_public_key(pub: bytes) -> bool:
+    """Return True if `pub` is not a canonical, non-small-order 32-byte Ed25519 point encoding."""
+    if len(pub) != 32:
+        return True
+    n = int.from_bytes(pub, "little")
+    y, sign = n & ((1 << 255) - 1), n >> 255
+    if y >= _p:
+        return True
+    if sign and y in (1, _p - 1):
+        return True
+    return pub in _SMALL_ORDER
+
 
 def _add(P, Q):
     x1, y1, z1, t1 = P
@@ -126,7 +152,7 @@ def sign(seed: bytes, msg: bytes, *, pure: bool = False) -> bytes:
 
 
 def verify(pub: bytes, msg: bytes, sig: bytes, *, pure: bool = False) -> bool:
-    if len(sig) != 64 or len(pub) != 32:
+    if len(sig) != 64 or is_weak_public_key(pub) or is_weak_public_key(sig[:32]):
         return False
     if HAVE_CRYPTOGRAPHY and not pure:
         try:
@@ -163,7 +189,7 @@ def sign_ph(seed: bytes, msg: bytes) -> bytes:
 
 
 def verify_ph(pub: bytes, msg: bytes, sig: bytes) -> bool:
-    if len(sig) != 64 or len(pub) != 32:
+    if len(sig) != 64 or is_weak_public_key(pub) or is_weak_public_key(sig[:32]):
         return False
     ph = hashlib.sha512(msg).digest()
     A, R = _decode(pub), _decode(sig[:32])
