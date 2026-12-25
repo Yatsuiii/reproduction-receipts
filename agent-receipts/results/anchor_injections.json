@@ -2,7 +2,7 @@
  "format": "agent-receipts-anchor-results/1",
  "python": "3.13.18",
  "log": "local Rekor v1 stand-in (anchor_injections/fakelog.py); live-log formats are checked in tests/test_rekor_live.py",
- "wall_seconds": 1.844,
+ "wall_seconds": 2.167,
  "attacks": 11,
  "detected": {
   "sdk_anchored": 10,
@@ -141,7 +141,7 @@
       "anchor_untrusted_log"
      ],
      "findings": [
-      "anchor_untrusted_log line 4 (seq 3): logID 71a9ea203a995e1b... is not a pinned log key"
+      "anchor_untrusted_log line 4 (seq 3): logID 191b368fb07eb1e6... is not a pinned log key"
      ]
     },
     "v0_no_anchor": {

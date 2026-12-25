@@ -114,6 +114,40 @@ How far this has been tested, plainly:
   `anchor_mismatch`). The workflow stays manual because each run publishes a permanent public entry.
 - Ed25519ph matches the RFC 8032 test vector. P-256 verification is pure Python and cross-checked against `cryptography`.
 
+## Checking a voice agent's calls against the calendar
+
+`receipt check-calls` answers one question about a day of calls: did the thing the agent told the caller really happen? It reads Retell
+call objects and a calendar and/or CRM export, on your machine, and lists the calls that don't match.
+
+```sh
+receipt check-calls calls.json --tz Australia/Brisbane --bookings calendar.csv --crm workflow_log.csv
+receipt check-calls calls.json --tz Australia/Brisbane --bookings calendar.csv --sign agent.key   # plus a signed receipt
+```
+
+- `calls.json`: Retell `get-call` responses, as one JSON list or a folder of files. `v3/list-calls` leaves the transcript out, so
+  fetch each call with `get-call`. Without a transcript the call is listed for a person, never passed.
+- `--bookings`: a CSV with a start time and a phone number, or Google Calendar `events.list` JSON with the number in the event.
+- `--crm`: a CSV that should have a row for every call, matched by call id, or by phone number and created time.
+- Columns are guessed from their names. `--column phone=Mobile` sets one, `--time-format` reads times that aren't ISO. If a file can't
+  be read properly it stops with exit code 2 instead of reporting a clean day. On Windows, `pip install tzdata` first.
+
+It reports bookings that are missing, at another time, or made twice; bookings that exist after the agent said it failed; "connecting
+you now" with no transfer; and calls with no CRM row. The signed receipt holds file hashes, call ids and results, no phone numbers.
+
+The test day is made up: 24 calls, written and frozen before the code ([cases](callcheck_injections/cases.py),
+[results](results/callcheck.json)). It has not been run on a real business's calls yet.
+
+| check | mismatches caught (of 11) | false alarms (of 10 good calls) |
+| --- | --- | --- |
+| believe the booking tool's own result | 2 | 2 |
+| is the caller's number in the calendar at all | 4 | 0 |
+| `check-calls` | 11 | 0 |
+
+The weak part is reading what the agent said. It uses fixed English phrases, and on 12 promises worded in ways it wasn't written for it
+recognised 4. So when a booking tool reported success, that counts as the promise. When no tool ran but the agent named a day or time,
+the call goes on the list to check by hand, which covered 7 of the other 8. The last one ("Booked! You'll get a text shortly.") would
+be missed. Expect to add phrases for each agent.
+
 ## Worked example: an MCP client
 
 [`examples/mcp/`](examples/mcp/) runs a real MCP server (mcp 2.3.0, stdio) and a client whose session is wrapped in
