@@ -1,6 +1,7 @@
 """Pre-execution delegation, policy limits, expiry, revocation, and sub-delegation attenuation tests."""
 import copy
 import datetime as dt
+import importlib.util
 import json
 import subprocess
 import sys
@@ -9,13 +10,20 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from agent_receipts import Signer, sha256_json
-from agent_receipts.delegation import evaluate_delegation, issue_mandate
-from agent_receipts.selfhost import Store, create_app, initialize, signature_ok
+HAVE_SELFHOST_HTTP = bool(importlib.util.find_spec("fastapi") and importlib.util.find_spec("httpx"))
+if HAVE_SELFHOST_HTTP:
+    from fastapi.testclient import TestClient  # noqa: E402
+
+from agent_receipts import Signer, sha256_json  # noqa: E402
+from agent_receipts.delegation import evaluate_delegation, issue_mandate  # noqa: E402
+from agent_receipts.selfhost import Store, create_app, initialize, signature_ok  # noqa: E402
 
 
+@unittest.skipUnless(HAVE_SELFHOST_HTTP, "fastapi and httpx not installed")
 class DelegationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -194,7 +202,7 @@ class DelegationTests(unittest.TestCase):
         snap_path.write_text(json.dumps(snap), encoding="utf-8")
         cli_ok = subprocess.run(
             [sys.executable, "-m", "agent_receipts.selfhost", "verify", str(snap_path), "--public-key", str(self.home / "evidence.pub")],
-            capture_output=True, text=True,
+            cwd=ROOT, capture_output=True, text=True,
         )
         self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
         self.assertEqual(cli_ok.stdout.strip(), "VALID")
@@ -203,7 +211,7 @@ class DelegationTests(unittest.TestCase):
         snap_path.write_text(json.dumps(tampered_snap), encoding="utf-8")
         cli_bad = subprocess.run(
             [sys.executable, "-m", "agent_receipts.selfhost", "verify", str(snap_path), "--public-key", str(self.home / "evidence.pub")],
-            capture_output=True, text=True,
+            cwd=ROOT, capture_output=True, text=True,
         )
         self.assertEqual(cli_bad.returncode, 1)
         self.assertEqual(cli_bad.stdout.strip(), "INVALID")

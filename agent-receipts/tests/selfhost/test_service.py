@@ -1,8 +1,10 @@
 import concurrent.futures
 import copy
 import datetime as dt
+import importlib.util
 import json
 import os
+import sys
 import tempfile
 import threading
 import unittest
@@ -10,13 +12,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from fastapi.testclient import TestClient
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from agent_receipts.selfhost import (
+HAVE_SELFHOST_HTTP = bool(importlib.util.find_spec("fastapi") and importlib.util.find_spec("httpx"))
+if HAVE_SELFHOST_HTTP:
+    from fastapi.testclient import TestClient  # noqa: E402
+
+from agent_receipts.selfhost import (  # noqa: E402
     Store, ServiceError, create_app, initialize, signature_ok,
 )
 
 
+@unittest.skipUnless(HAVE_SELFHOST_HTTP, "fastapi and httpx not installed")
 class ServiceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

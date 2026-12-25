@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -12,7 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_receipts.selfhost import MAX_ATTEMPTS, ServiceError, Store, initialize, signature_ok
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from agent_receipts.selfhost import MAX_ATTEMPTS, ServiceError, Store, initialize, signature_ok  # noqa: E402
 
 
 class SlowFastHandler(BaseHTTPRequestHandler):
