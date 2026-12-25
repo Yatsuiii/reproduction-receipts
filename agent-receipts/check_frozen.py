@@ -16,7 +16,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 REGISTRY = HERE / "FROZEN.json"
 FILES = ["FORMAT.md", "ANCHOR.md"]
-ROOTS = ["injections", "adapter_injections", "anchor_injections"]
+ROOTS = ["injections", "adapter_injections", "anchor_injections", "callcheck_injections"]
 
 
 def sha256(p: Path) -> str:

@@ -8,6 +8,8 @@
   "anchor_injections/EXPECTED.json": "821b7bf14552844a100a3cf64a72353ce78049cbed70219e64eace926a30d969",
   "anchor_injections/cases.py": "ef9abd15088f840b9908cb840d23badb9f528b3aa4e4af10094aeceba86e0df1",
   "anchor_injections/fakelog.py": "8f9acd833bc6cf9dd957408ac7f3ae8eb2686ab7c07410d05791cab6b7009d3b",
+  "callcheck_injections/EXPECTED.json": "3137fda4de88a35cb4e00ba8f10583b57c1e37c5242a5b082cb2dba854db0edf",
+  "callcheck_injections/cases.py": "824a1de62093a532a30a553cd736bea5eaec2ab5dfbfebb35554ea2a665bb985",
   "injections/EXPECTED.json": "c6f6a5e94da5b46362a762a60687213f822afaebc11944cd606a968da1ae745b",
   "injections/injections.py": "dc8dc7ea14311d42aca28b17ec169216c8f3cf949183011baa4f888935775faf"
  }

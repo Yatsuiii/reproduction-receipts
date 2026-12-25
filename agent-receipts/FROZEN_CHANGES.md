@@ -10,3 +10,5 @@ and whether results had already been seen when the change was made.
   the adapters' fidelity (failures recorded as errors, nothing missed) and the frameworks' own records as the baseline.
 - 2026-11-21, anchoring: added `ANCHOR.md` and `anchor_injections/` (`cases.py`, `fakelog.py`, `EXPECTED.json`), written before
   any anchoring code, to close the `holder_rewrite` blind spot with a public transparency log. No existing frozen file changed.
+- 2026-12-25, call check: added `callcheck_injections/` (`cases.py`, `EXPECTED.json`), written before `agent_receipts/callcheck.py`,
+  for comparing what a Retell voice agent said with a calendar or CRM export. No existing frozen file changed.
