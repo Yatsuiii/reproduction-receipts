@@ -193,6 +193,33 @@ class VerifierBugRegressions(unittest.TestCase):
         self.assertFalse(rep.ok)
         self.assertIn("bad_signature", rep.codes())
 
+    def test_anchor_verification_reports_malformed_on_nan_close_record(self):
+        from anchor_injections.fakelog import FakeRekor  # noqa: E402
+
+        p = self.root / "anchored_nan.jsonl"
+        with Recorder(p, signer=self.signer, actor="pilot-agent") as rec:
+            rec.call("x", lambda: {"ok": 1}, {})
+        close_rec = rekor._close(p)
+        log = FakeRekor()
+        entry = rekor.proposed_entry(close_rec, self.signer)
+        bundle = log.bundle(log.add(entry, integrated_time=int(close_rec["t"]) + 5))
+
+        # Sanity: honest anchored receipt passes cleanly.
+        ok_rep = verify(p, trusted=self.trusted, anchor_bundle=bundle, log_keys=[log.pub_pem])
+        self.assertTrue(ok_rep.ok, str(ok_rep))
+
+        # Mutate close record timestamp to NaN -> must report malformed + anchor_mismatch without crashing.
+        lines = p.read_text(encoding="utf-8").splitlines()
+        close_obj = json.loads(lines[-1])
+        lines[-1] = lines[-1].replace(f'"t":{close_obj["t"]}', '"t":NaN').replace(f'"t": {close_obj["t"]}', '"t":NaN')
+        self.assertIn('"t":NaN', lines[-1])
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        rep = verify(p, trusted=self.trusted, anchor_bundle=bundle, log_keys=[log.pub_pem])
+        self.assertFalse(rep.ok)
+        self.assertIn("malformed", rep.codes())
+        self.assertIn("anchor_mismatch", rep.codes())
+
 
 if __name__ == "__main__":
     unittest.main()

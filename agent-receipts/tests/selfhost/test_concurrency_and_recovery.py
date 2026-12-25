@@ -195,6 +195,49 @@ class ConcurrencyAndRecoveryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "HTTPS"):
                 Store(p)
 
+            # Empty hostname fails fast at startup
+            cfg["workflows"]["refund"]["source"] = {
+                "kind": "rest",
+                "url": "https:///refunds/{id}",
+            }
+            (p / "config.json").write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, "invalid REST destination"):
+                Store(p)
+
+    def test_crashed_admin_recheck_not_reclaimed_by_submit_check(self):
+        """Role-separation regression: POST /api/checks must return committed attempt 1 instead of reclaiming an admin recheck."""
+        with tempfile.TemporaryDirectory() as d:
+            now_box = [dt.datetime(2026, 12, 23, 12, 0, 0, tzinfo=dt.timezone.utc)]
+            s = self._make_rest_store(Path(d), monthly_limit=5, clock=lambda: now_box[0], lease_ttl_seconds=10.0)
+            req = {"action_id": "role-sep-1", "workflow": "refund", "record_id": "fast1", "expected": {}}
+            first = s.run(req)
+            self.assertEqual(first["receipt"]["attempt"], 1)
+            self.assertFalse(first["reused"])
+
+            def crash_recheck(action_id, lease_token):
+                raise RuntimeError("simulated crash during admin recheck")
+
+            with self.assertRaises(RuntimeError):
+                s.run(recheck="role-sep-1", _before_finalize=crash_recheck)
+
+            # While recheck is pending (unexpired lease), idempotent submit returns attempt 1 immediately without 409.
+            during = s.run(req)
+            self.assertTrue(during["reused"])
+            self.assertEqual(during["receipt"]["attempt"], 1)
+
+            # After recheck lease expires, submit path MUST STILL return attempt 1 and NEVER run attempt 2.
+            now_box[0] = now_box[0] + dt.timedelta(seconds=15)
+            after_exp = s.run(req)
+            self.assertTrue(after_exp["reused"])
+            self.assertEqual(after_exp["receipt"]["attempt"], 1)
+            self.assertEqual(len(s.history("role-sep-1")), 1)
+
+            # Admin recheck cleanly recovers the expired lease and commits attempt 2.
+            recovered = s.run(recheck="role-sep-1")
+            self.assertFalse(recovered["reused"])
+            self.assertEqual(recovered["receipt"]["attempt"], 2)
+            self.assertEqual(len(s.history("role-sep-1")), 2)
+
     def test_preview1_database_migrates_cleanly(self):
         """Verify existing preview-1 SQLite DB without state/lease columns migrates without losing receipts."""
         with tempfile.TemporaryDirectory() as d:

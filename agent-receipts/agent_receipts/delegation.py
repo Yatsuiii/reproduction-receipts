@@ -11,6 +11,7 @@ Trust boundaries:
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 from typing import Any
 
@@ -25,7 +26,7 @@ HEX_SIG = re.compile(r"^[0-9a-fA-F]{128}$")
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def parse_utc(value: Any) -> dt.datetime:
@@ -121,6 +122,13 @@ def _validate_mandate_shape(mandate: Any) -> list[str]:
             mapping = constraints["allowed_values"]
             if not isinstance(mapping, dict) or not all(isinstance(k, str) and isinstance(v, list) and len(v) > 0 for k, v in mapping.items()):
                 reasons.append("mandate_malformed")
+            else:
+                try:
+                    for vals in mapping.values():
+                        for item in vals:
+                            canonical(item)
+                except (TypeError, ValueError):
+                    reasons.append("mandate_malformed")
         if "record_id_prefix" in constraints:
             if not isinstance(constraints["record_id_prefix"], str) or not constraints["record_id_prefix"]:
                 reasons.append("mandate_malformed")
@@ -211,9 +219,12 @@ def _check_policy_limits(mandate: dict[str, Any], record_id: str, expected: dict
         if field not in expected:
             reasons.append("constraint_field_invalid")
         else:
-            allowed_canon = {canonical(v) for v in allowed}
-            if canonical(expected[field]) not in allowed_canon:
-                reasons.append("value_not_allowed")
+            try:
+                allowed_canon = {canonical(v) for v in allowed}
+                if canonical(expected[field]) not in allowed_canon:
+                    reasons.append("value_not_allowed")
+            except (TypeError, ValueError):
+                reasons.append("constraint_field_invalid")
     return sorted(set(reasons))
 
 
@@ -274,6 +285,8 @@ def evaluate_delegation(
     for item in ancestors:
         if _validate_mandate_shape(item):
             reasons.append("ancestor_malformed")
+    if isinstance(full_chain[0], dict) and "parent_mandate_sha256" in full_chain[0]:
+        reasons.append("chain_missing")
     if reasons:
         base["reasons"] = sorted(set(reasons))
         return base

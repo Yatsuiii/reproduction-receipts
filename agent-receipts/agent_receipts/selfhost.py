@@ -23,6 +23,8 @@ from .canon import body, canonical
 from .delegation import HEX_PUBKEY, SAFE_ID, evaluate_delegation
 
 FORMAT = "agent-receipts/outcome-v1"
+REVOCATIONS_FORMAT = "agent-receipts/revocations-v1"
+VERIFIABLE_FORMATS = (FORMAT, REVOCATIONS_FORMAT)
 ID = re.compile(r"^[A-Za-z0-9_:/.-]{1,128}$")
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_REQUEST_BYTES = 64 * 1024
@@ -141,6 +143,7 @@ def validate_rest_source_config(source: dict) -> None:
     prefix = urllib.parse.urlsplit(template)
     if (
         "{id}" in prefix.netloc
+        or not prefix.hostname
         or prefix.username
         or prefix.password
         or prefix.fragment
@@ -187,7 +190,7 @@ def read_source(home, source, record_id):
             raw = resp.read(MAX_SOURCE_BYTES + 1)
         if len(raw) > MAX_SOURCE_BYTES:
             raise ValueError("response exceeds size limit")
-        return pointer(json.loads(raw), source.get("record_pointer", ""))
+        return pointer(json.loads(raw, parse_constant=_reject_json_constant), source.get("record_pointer", ""))
     raise ValueError("unknown source kind")
 
 
@@ -217,14 +220,16 @@ def compare(home, workflow, record_id, expected):
     return status, details
 
 
-def signature_ok(receipt, pinned_public_key):
+def signature_ok(receipt, pinned_public_key, *, allowed_formats=VERIFIABLE_FORMATS):
     try:
         if not isinstance(receipt, dict) or not isinstance(pinned_public_key, str) or not HEX_PUBKEY.fullmatch(pinned_public_key):
             return False
         sig = receipt.get("sig")
         if not isinstance(sig, str) or len(sig) != 128 or not all(c in "0123456789abcdefABCDEF" for c in sig):
             return False
-        return (receipt["format"] == FORMAT and receipt["key"].lower() == pinned_public_key.lower()
+        if receipt.get("format") not in allowed_formats:
+            return False
+        return (receipt["key"].lower() == pinned_public_key.lower()
                 and ed25519.verify(bytes.fromhex(pinned_public_key), body(receipt), bytes.fromhex(sig)))
     except (KeyError, TypeError, ValueError):
         return False
@@ -425,7 +430,7 @@ class Store:
         with self.connect() as db:
             rows = db.execute("SELECT mandate_id, revoked_at, reason FROM revocations ORDER BY revoked_at, mandate_id").fetchall()
         items = [{"mandate_id": r["mandate_id"], "revoked_at": r["revoked_at"], "reason": r["reason"]} for r in rows]
-        return seal({"format": "agent-receipts/revocations-v1", "as_of": iso_utc(self.clock()),
+        return seal({"format": REVOCATIONS_FORMAT, "as_of": iso_utc(self.clock()),
                      "revocations": items}, self.signer)
 
     def _revoked_id_set(self) -> set[str]:
@@ -448,13 +453,15 @@ class Store:
                 if row:
                     if row["fingerprint"] != fingerprint:
                         raise ServiceError(409, "action_id_conflict")
-                    if row["state"] == "finalized":
-                        previous = db.execute(
-                            "SELECT evidence FROM receipts WHERE action_id=? ORDER BY attempt DESC LIMIT 1",
-                            (req["action_id"],),
-                        ).fetchone()
+                    previous = db.execute(
+                        "SELECT evidence FROM receipts WHERE action_id=? ORDER BY attempt DESC LIMIT 1",
+                        (req["action_id"],),
+                    ).fetchone()
+                    if previous is not None:
                         return {"done": True, "result": {"receipt": json.loads(previous["evidence"]), "reused": True, "usage": self.usage(db)}}
-                    # Action is currently pending: reclaim if lease expired (crash recovery), else wait briefly.
+                    if row["state"] == "finalized":
+                        raise ServiceError(500, "missing_finalized_receipt")
+                    # Initial attempt is pending (no committed receipt yet): reclaim if lease expired, else wait briefly.
                     if not row["lease_expires"] or row["lease_expires"] <= ts_iso:
                         lease_token = secrets.token_hex(16)
                         db.execute(
@@ -611,7 +618,8 @@ class Store:
                 receipt = json.loads(row["evidence"])
                 item = {"action_id": row["action_id"], "checked_at": row["created"],
                         "status": row["status"], "workflow": receipt["workflow"],
-                        "checks": receipt["checks"], "signature_valid": signature_ok(receipt, self.signer.public_hex)}
+                        "checks": receipt["checks"],
+                        "signature_valid": signature_ok(receipt, self.signer.public_hex, allowed_formats=(FORMAT,))}
                 if "authorization" in receipt:
                     item["authorization"] = {
                         "decision": receipt["authorization"]["decision"],
@@ -634,13 +642,13 @@ class Store:
             return [json.loads(row["evidence"]) for row in rows]
 
 
-def create_app(home=None):
+def create_app(home=None, clock=now):
     from fastapi import FastAPI, Query, Request
     from fastapi.responses import HTMLResponse, JSONResponse
     # With postponed annotations, FastAPI needs Request in module globals.
     globals()["Request"] = Request
     app = FastAPI(title="Agent Receipts", docs_url=None, redoc_url=None, openapi_url=None)
-    store = Store(Path(home or os.environ.get("AR_HOME", "./receipt-data")))
+    store = Store(Path(home or os.environ.get("AR_HOME", "./receipt-data")), clock=clock)
 
     @app.exception_handler(ServiceError)
     async def handle_error(request, exc):
@@ -772,8 +780,11 @@ def main():
         import uvicorn
         uvicorn.run(create_app(home), host=args.host, port=args.port, access_log=False)
     elif args.command == "verify":
-        record = load_json(args.receipt)
-        valid = signature_ok(record, Path(args.public_key).read_text().strip())
+        try:
+            record = load_json(args.receipt)
+            valid = signature_ok(record, Path(args.public_key).read_text().strip())
+        except (OSError, ValueError):
+            valid = False
         print("VALID" if valid else "INVALID")
         sys.exit(0 if valid else 1)
 

@@ -2,6 +2,8 @@
 import copy
 import datetime as dt
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +12,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from agent_receipts import Signer, sha256_json
-from agent_receipts.delegation import issue_mandate
+from agent_receipts.delegation import evaluate_delegation, issue_mandate
 from agent_receipts.selfhost import Store, create_app, initialize, signature_ok
 
 
@@ -31,7 +33,7 @@ class DelegationTests(unittest.TestCase):
         (self.home / "config.json").write_text(json.dumps(cfg))
 
         self.store = Store(self.home, clock=lambda: self.clock_now)
-        self.client = TestClient(create_app(self.home))
+        self.client = TestClient(create_app(self.home, clock=lambda: self.clock_now))
         self.submit = {"Authorization": "Bearer " + self.store.submit_token}
         self.admin = {"Authorization": "Bearer " + self.store.admin_token}
 
@@ -187,6 +189,24 @@ class DelegationTests(unittest.TestCase):
         snap = self.client.get("/api/revocations", headers=self.admin).json()
         self.assertEqual(snap["format"], "agent-receipts/revocations-v1")
         self.assertEqual(snap["revocations"][0]["mandate_id"], "m-rev-001")
+        self.assertTrue(signature_ok(snap, self.store.signer.public_hex))
+        snap_path = self.home / "revocations_snapshot.json"
+        snap_path.write_text(json.dumps(snap), encoding="utf-8")
+        cli_ok = subprocess.run(
+            [sys.executable, "-m", "agent_receipts.selfhost", "verify", str(snap_path), "--public-key", str(self.home / "evidence.pub")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cli_ok.returncode, 0, cli_ok.stderr)
+        self.assertEqual(cli_ok.stdout.strip(), "VALID")
+        tampered_snap = copy.deepcopy(snap)
+        tampered_snap["revocations"] = []
+        snap_path.write_text(json.dumps(tampered_snap), encoding="utf-8")
+        cli_bad = subprocess.run(
+            [sys.executable, "-m", "agent_receipts.selfhost", "verify", str(snap_path), "--public-key", str(self.home / "evidence.pub")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(cli_bad.returncode, 1)
+        self.assertEqual(cli_bad.stdout.strip(), "INVALID")
         rep = self.client.get("/api/report", headers=self.admin).json()
         self.assertEqual(rep["counts"].get("denied"), 2)
         self.assertEqual(rep["total_exceptions"], 2)
@@ -255,6 +275,91 @@ class DelegationTests(unittest.TestCase):
         r_anc = self.store.run(self._req("ch-anc-rev", amount_cents=2400, mandate=child_ok, chain=[parent]))["receipt"]
         self.assertEqual(r_anc["status"], "denied")
         self.assertIn("ancestor_revoked", r_anc["authorization"]["reasons"])
+
+    def test_multi_trusted_issuer_chain_truncation_denied(self):
+        carol_signer = Signer.generate()
+        trusted = {
+            "ops-admin@acme.test": self.root_signer.public_hex,
+            "svc:mid": self.mid_signer.public_hex,
+        }
+        m_parent = self._mandate(
+            mandate_id="m-root-trunc",
+            subject="svc:mid",
+            subject_key=self.mid_signer.public_hex,
+        )
+        m_mid = issue_mandate(
+            signer=self.mid_signer,
+            mandate_id="m-mid-trunc",
+            issuer="svc:mid",
+            subject="svc:carol",
+            subject_key=carol_signer.public_hex,
+            workflows=["refund"],
+            issued_at="2026-12-23T11:15:00Z",
+            not_before="2026-12-23T11:15:00Z",
+            expires_at="2026-12-23T17:00:00Z",
+            constraints={"max_values": {"amount_cents": 4000}, "record_id_prefix": "refund-"},
+            parent_mandate_sha256=sha256_json(m_parent),
+        )
+        m_leaf = issue_mandate(
+            signer=carol_signer,
+            mandate_id="m-leaf-trunc",
+            issuer="svc:carol",
+            subject="agent:refund-bot",
+            workflows=["refund"],
+            issued_at="2026-12-23T11:30:00Z",
+            not_before="2026-12-23T11:30:00Z",
+            expires_at="2026-12-23T16:00:00Z",
+            constraints={"max_values": {"amount_cents": 3000}, "record_id_prefix": "refund-"},
+            parent_mandate_sha256=sha256_json(m_mid),
+        )
+        # Full 3-link chain authorizes before revocation, and denies after parent revocation.
+        ok = evaluate_delegation(
+            actor="agent:refund-bot", workflow="refund", record_id="refund-001",
+            expected={"amount_cents": 2400}, mandate=m_leaf, chain=[m_parent, m_mid],
+            trusted_issuers=trusted, revoked_ids=set(), now=self.clock_now,
+        )
+        self.assertEqual(ok["decision"], "authorized")
+        rev = evaluate_delegation(
+            actor="agent:refund-bot", workflow="refund", record_id="refund-001",
+            expected={"amount_cents": 2400}, mandate=m_leaf, chain=[m_parent, m_mid],
+            trusted_issuers=trusted, revoked_ids={"m-root-trunc"}, now=self.clock_now,
+        )
+        self.assertEqual(rev["decision"], "denied")
+        self.assertIn("ancestor_revoked", rev["reasons"])
+        # Dropping the revoked root must NEVER bypass revocation even though svc:mid is in trusted_issuers.
+        truncated = evaluate_delegation(
+            actor="agent:refund-bot", workflow="refund", record_id="refund-001",
+            expected={"amount_cents": 2400}, mandate=m_leaf, chain=[m_mid],
+            trusted_issuers=trusted, revoked_ids={"m-root-trunc"}, now=self.clock_now,
+        )
+        self.assertEqual(truncated["decision"], "denied")
+        self.assertIn("chain_missing", truncated["reasons"])
+
+    def test_direct_evaluate_delegation_rejects_nan_and_inf(self):
+        m = self._mandate(
+            constraints={
+                "max_values": {"amount_cents": 5000},
+                "min_values": {"amount_cents": 100},
+                "allowed_values": {"currency": ["USD"]},
+                "record_id_prefix": "refund-",
+            }
+        )
+        trusted = {"ops-admin@acme.test": self.root_signer.public_hex}
+        for bad_num in (float("nan"), float("inf"), float("-inf")):
+            res = evaluate_delegation(
+                actor="agent:refund-bot", workflow="refund", record_id="refund-001",
+                expected={"amount_cents": bad_num, "currency": "USD"},
+                mandate=m, chain=None, trusted_issuers=trusted, revoked_ids=set(), now=self.clock_now,
+            )
+            self.assertEqual(res["decision"], "denied", bad_num)
+            self.assertIn("constraint_field_invalid", res["reasons"], bad_num)
+        res_allow = evaluate_delegation(
+            actor="agent:refund-bot", workflow="refund", record_id="refund-001",
+            expected={"amount_cents": 500, "currency": float("nan")},
+            mandate=m, chain=None, trusted_issuers=trusted, revoked_ids=set(), now=self.clock_now,
+        )
+        self.assertEqual(res_allow["decision"], "denied")
+        self.assertIn("constraint_field_invalid", res_allow["reasons"])
 
 
 if __name__ == "__main__":
