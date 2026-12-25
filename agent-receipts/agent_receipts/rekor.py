@@ -42,9 +42,18 @@ def proposed_entry(close_record: dict, signer) -> dict:
                                    "publicKey": {"content": base64.b64encode(ed25519_pem(signer.public)).decode()}}}}
 
 
+def _reject_json_constant(token: str):
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
 def _close(path) -> dict:
-    lines = [json.loads(x) for x in Path(path).read_text(encoding="utf-8").splitlines() if x.strip()]
-    if not lines or lines[-1].get("type") != "close":
+    raw_lines = Path(path).read_text(encoding="utf-8").split("\n")
+    lines = [
+        json.loads(ln[:-1] if ln.endswith("\r") else ln, parse_constant=_reject_json_constant)
+        for ln in raw_lines
+        if ln.strip(" \t\r")
+    ]
+    if not lines or not isinstance(lines[-1], dict) or lines[-1].get("type") != "close":
         raise ValueError("receipt has no close record; close() it before anchoring")
     return lines[-1]
 
@@ -168,7 +177,7 @@ def verify_anchor(path, bundle: dict | None, *, log_keys, max_delay: float = 360
         if bundle.get("format") != BUNDLE_FORMAT:
             raise ValueError(f"bundle format {bundle.get('format')!r}")
         entry = bundle["entry"]
-        body = json.loads(base64.b64decode(entry["body"]))
+        body = json.loads(base64.b64decode(entry["body"]), parse_constant=_reject_json_constant)
         if body.get("kind") != "hashedrekord" or body["spec"]["data"]["hash"]["algorithm"] != "sha512":
             raise ValueError("entry is not a sha512 hashedrekord")
         logged_hash = body["spec"]["data"]["hash"]["value"]
@@ -180,19 +189,23 @@ def verify_anchor(path, bundle: dict | None, *, log_keys, max_delay: float = 360
     out = verify_entry(entry, log_keys)
     try:
         close = _close(path)
-    except ValueError as e:
+        artifact = record_body(close)
+    except (ValueError, UnicodeDecodeError, TypeError) as e:
         return out + [("anchor_mismatch", str(e))]
-    artifact = record_body(close)
-    if entry_key.hex() != close.get("key", "").lower():
+    close_key = close.get("key")
+    if not isinstance(close_key, str) or entry_key.hex() != close_key.lower():
         out.append(("anchor_key_mismatch", "the log entry was made with a different key from the receipt's"))
     elif not ed25519.verify_ph(entry_key, artifact, entry_sig):
         out.append(("anchor_bad_signature", "the entry's Ed25519ph signature does not cover this close record"))
     if logged_hash != hashlib.sha512(artifact).hexdigest():
         out.append(("anchor_mismatch", "the logged hash is not this receipt's close record"))
     t = entry.get("integratedTime")
-    if isinstance(t, int):
-        if t - close["t"] > max_delay:
-            out.append(("anchor_late", f"anchored {int(t - close['t'])} s after the receipt closed (max {int(max_delay)})"))
-        elif close["t"] - t > 300:
-            out.append(("anchor_late", f"anchored {int(close['t'] - t)} s before the receipt says it closed"))
+    close_t = close.get("t")
+    if isinstance(t, int) and not isinstance(t, bool):
+        if not isinstance(close_t, (int, float)) or isinstance(close_t, bool):
+            out.append(("anchor_mismatch", "close record has invalid timestamp"))
+        elif t - close_t > max_delay:
+            out.append(("anchor_late", f"anchored {int(t - close_t)} s after the receipt closed (max {int(max_delay)})"))
+        elif close_t - t > 300:
+            out.append(("anchor_late", f"anchored {int(close_t - t)} s before the receipt says it closed"))
     return out

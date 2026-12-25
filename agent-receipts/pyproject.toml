@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-receipts"
-version = "0.0.1"
+version = "0.0.1+pilot.1"
 description = "Signed, chained, replayable records of what an AI agent's tool calls actually did, checkable by someone who was not there"
 readme = "README.md"
 license = {text = "MIT"}
@@ -17,6 +17,8 @@ mcp = ["mcp>=2,<3"]
 langgraph = ["langgraph>=1.2"]
 openai-agents = ["openai-agents>=0.20"]
 crewai = ["crewai>=1.15"]
+selfhost = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "cryptography>=42,<55"]
+selfhost-test = ["fastapi>=0.115,<1", "uvicorn>=0.30,<1", "cryptography>=42,<55", "httpx>=0.27,<1"]
 
 [project.scripts]
 receipt = "agent_receipts.__main__:main"

@@ -57,3 +57,41 @@ jobs:
             d=examples/frameworks/out/$f
             python -m agent_receipts verify $d/receipt.jsonl --trust "$(cat $d/public_key.txt)" --anchor "$(cat $d/anchor.txt)"
           done
+  selfhost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+      - name: Frozen spec and failure injections unchanged
+        run: python agent-receipts/check_frozen.py
+      - name: Install package with declared selfhost-test extras
+        run: pip install "./agent-receipts[selfhost-test]"
+      - name: Selfhost service, delegation, and concurrency tests (zero skips)
+        working-directory: agent-receipts
+        run: |
+          python -c "import fastapi, uvicorn, cryptography, httpx"
+          python -m unittest discover -s tests/selfhost -t . -v 2>&1 | tee /tmp/selfhost_tests.log
+          python - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("/tmp/selfhost_tests.log").read_text(encoding="utf-8")
+          m = re.search(r"^Ran (\d+) tests? in ", log, re.M)
+          assert m and int(m.group(1)) >= 30, f"expected >=30 selfhost tests, got {m.group(1) if m else None}"
+          assert re.search(r"^OK$", log, re.M), "expected OK with zero skipped tests"
+          PY
+      - name: Verifier regression tests (zero skips)
+        working-directory: agent-receipts
+        run: |
+          python -m unittest discover -s tests -p test_verifier_regressions.py -v 2>&1 | tee /tmp/verifier_regressions.log
+          python - <<'PY'
+          import pathlib, re
+          log = pathlib.Path("/tmp/verifier_regressions.log").read_text(encoding="utf-8")
+          m = re.search(r"^Ran (\d+) tests? in ", log, re.M)
+          assert m and int(m.group(1)) >= 6, f"expected >=6 verifier regression tests, got {m.group(1) if m else None}"
+          assert re.search(r"^OK$", log, re.M), "expected OK with zero skipped tests"
+          PY
+      - name: Full agent-receipts unittest discovery with selfhost-test extras
+        working-directory: agent-receipts
+        run: python -m unittest discover -s tests -t . -v
