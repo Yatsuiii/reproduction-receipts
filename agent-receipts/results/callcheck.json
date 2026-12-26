@@ -1,0 +1,19 @@
+{
+ "format": "agent-receipts-callcheck/1",
+ "data": "made up",
+ "mismatches": 11,
+ "fine_calls": 10,
+ "check_calls": {
+  "caught": 11,
+  "false_alarms": 0
+ },
+ "baseline_trust_the_tool": {
+  "caught": 2,
+  "false_alarms": 2
+ },
+ "baseline_phone_in_calendar": {
+  "caught": 4,
+  "false_alarms": 0
+ },
+ "departures": {}
+}

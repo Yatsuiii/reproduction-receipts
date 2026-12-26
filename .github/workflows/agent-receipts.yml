@@ -20,6 +20,8 @@ jobs:
         run: python agent-receipts/check_frozen.py
       - name: Tests with nothing installed (pure-Python Ed25519, MCP example skipped)
         run: python -m unittest discover -s agent-receipts/tests -v
+      - name: Call check on the frozen made-up day
+        run: python agent-receipts/run_callcheck_injections.py
       - name: Install optional extras
         run: pip install cryptography==50.0.1 mcp==2.3.0
       - name: Tests with cryptography and mcp, including the MCP worked example

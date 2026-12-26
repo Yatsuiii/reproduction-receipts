@@ -5,6 +5,8 @@
   receipt pubkey agent.key
   receipt anchor run.jsonl --key agent.key         # publish the close record's hash to Rekor (public, permanent)
   receipt log-key [--log-url URL] > rekor.pub      # fetch a log's public key once, to pin it
+  receipt check-calls calls.json --tz Australia/Brisbane --bookings calendar.csv --crm rows.csv
+                                                   # voice agent: what it told callers vs the calendar / CRM (local, sends nothing)
 
 verify reads, when not given on the command line:
   public_key.txt        next to the receipt, lines of ACTOR=PUBHEX (only meaningful if it reached you separately from
@@ -12,10 +14,12 @@ verify reads, when not given on the command line:
   anchor.txt            next to the receipt, a close hash handed over out of band
   <receipt>.anchor.json a transparency-log anchor; needs --log-key, the log's public key pinned by you
 
-Exit 0 when the receipt is valid (warnings such as stale allowed), 1 when it is not, 2 on usage errors."""
+Exit 0 when the receipt is valid (warnings such as stale allowed), 1 when it is not, 2 on usage errors. check-calls exits 0 only
+when no call needs looking at, 1 when any does, 2 when the files cannot be compared."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import secrets
@@ -84,6 +88,43 @@ def cmd_verify(a) -> int:
     return 0 if rep.ok else 1
 
 
+def cmd_check_calls(a) -> int:
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+    from . import callcheck as cc
+    from .recorder import Recorder
+    try:
+        if not (a.bookings or a.crm):
+            raise cc.BadInput("pass --bookings, --crm or both")
+        tz = ZoneInfo(a.tz)
+        columns = dict(c.split("=", 1) for c in a.column)
+        if set(columns) - set(cc.COLUMNS):
+            raise cc.BadInput(f"--column takes {', '.join(cc.COLUMNS)}")
+        files = [f for f in (a.calls, a.bookings, a.crm) if f]
+
+        def run(**_):
+            books = cc.load_rows(a.bookings, tz, ("start", "phone"), columns, a.time_format) if a.bookings else None
+            crm = cc.load_rows(a.crm, tz, ("created", "phone"), columns, a.time_format) if a.crm else None
+            return cc.check(cc.load_calls(a.calls), books, crm, tz)
+
+        results = run()
+        if a.sign:   # the receipt holds file hashes, call ids and verdicts, no phone numbers or times
+            kept = [{"call_id": r["call_id"], "kinds": [f["kind"] for f in r["findings"]]} for r in results]
+            hashes = {Path(f).name: _sha256(Path(f)) for f in files}
+            with Recorder(a.receipt, signer=Signer.from_file(a.sign), actor=a.actor) as rec:
+                rec.call("check_calls", lambda **_: kept, {"files": hashes, "tz": a.tz})
+    except (cc.BadInput, ZoneInfoNotFoundError, OSError, ValueError) as e:
+        print(f"cannot compare: {e}", file=sys.stderr)
+        return 2
+    print(json.dumps(results, indent=1) if a.json else cc.report(results))
+    return 1 if any(r["findings"] for r in results) else 0
+
+
+def _sha256(p: Path) -> str:
+    files = sorted(p.glob("*.json")) if p.is_dir() else [p]
+    return hashlib.sha256(b"".join(hashlib.sha256(f.read_bytes()).digest() for f in files) if p.is_dir() else p.read_bytes()).hexdigest()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="receipt", description="agent-receipts: record, verify and anchor tool-call receipts")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -108,6 +149,17 @@ def main(argv=None) -> int:
     an.add_argument("--log-url", default=None)
     lk = sub.add_parser("log-key", help="fetch a transparency log's public key (network)")
     lk.add_argument("--log-url", default=None)
+    cc = sub.add_parser("check-calls", help="compare a voice agent's calls with a calendar or CRM export")
+    cc.add_argument("calls", help="Retell calls: a JSON file or a folder of them")
+    cc.add_argument("--tz", required=True, help="the business's time zone, for example Australia/Brisbane")
+    cc.add_argument("--bookings", help="calendar export: CSV or Google Calendar events JSON")
+    cc.add_argument("--crm", help="CRM or workflow log CSV that should have a row for every call")
+    cc.add_argument("--column", action="append", default=[], metavar="FIELD=NAME", help="name a CSV column when it cannot be guessed")
+    cc.add_argument("--time-format", help="strptime format when times are not ISO")
+    cc.add_argument("--json", action="store_true")
+    cc.add_argument("--sign", metavar="KEY", help="also write a signed receipt of the result")
+    cc.add_argument("--receipt", default="call-check.receipt.jsonl")
+    cc.add_argument("--actor", default="call-check")
     a = ap.parse_args(argv)
 
     if a.cmd == "keygen":
@@ -125,6 +177,8 @@ def main(argv=None) -> int:
         return 0
     if a.cmd == "verify":
         return cmd_verify(a)
+    if a.cmd == "check-calls":
+        return cmd_check_calls(a)
     from . import rekor
     url = a.log_url or rekor.DEFAULT_LOG
     if a.cmd == "anchor":
