@@ -22,21 +22,23 @@ jobs:
         run: python -m unittest discover -s agent-receipts/tests -v
       - name: Call check on the frozen made-up day
         run: python agent-receipts/run_callcheck_injections.py
-      - name: Install optional extras
-        run: pip install cryptography==50.0.1 mcp==2.3.0
-      - name: Tests with cryptography and mcp, including the MCP worked example
+      - name: Install optional extras (including selfhost-test so PQ service tests never skip)
+        run: |
+          pip install "./agent-receipts[pq,mcp,selfhost-test]"
+          python -c "from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey, MLDSA87PrivateKey; MLDSA65PrivateKey.generate(); MLDSA87PrivateKey.generate()"
+      - name: Tests with cryptography, mcp, and selfhost-test extras
         run: python -m unittest discover -s agent-receipts/tests -v
       - name: Check the offline anchor verifier against the live public Rekor log (read only, publishes nothing)
         env:
           REKOR_LIVE: '1'
         run: python -m unittest discover -s agent-receipts/tests -p test_rekor_live.py -v
-      - name: Install the package and verify the committed example receipt with the one-command CLI
+      - name: Install the package and verify the committed legacy example receipt explicitly
         run: |
           pip install ./agent-receipts
-          cd agent-receipts/examples/mcp/out && receipt verify receipt.jsonl
+          cd agent-receipts/examples/mcp/out && receipt verify receipt.jsonl --allow-legacy-ed25519 --trust-file public_key.txt --anchor "$(cat anchor.txt)"
       - name: Verify the committed example receipt as a third party would
         working-directory: agent-receipts
-        run: python -m agent_receipts verify examples/mcp/out/receipt.jsonl --trust "$(cat examples/mcp/out/public_key.txt)" --anchor "$(cat examples/mcp/out/anchor.txt)"
+        run: python -m agent_receipts verify examples/mcp/out/receipt.jsonl --allow-legacy-ed25519 --trust "$(cat examples/mcp/out/public_key.txt)" --anchor "$(cat examples/mcp/out/anchor.txt)"
   frameworks:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -57,7 +59,7 @@ jobs:
         run: |
           for f in langgraph openai_agents crewai; do
             d=examples/frameworks/out/$f
-            python -m agent_receipts verify $d/receipt.jsonl --trust "$(cat $d/public_key.txt)" --anchor "$(cat $d/anchor.txt)"
+            python -m agent_receipts verify $d/receipt.jsonl --allow-legacy-ed25519 --trust "$(cat $d/public_key.txt)" --anchor "$(cat $d/anchor.txt)"
           done
   selfhost:
     runs-on: ubuntu-24.04

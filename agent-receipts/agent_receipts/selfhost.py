@@ -19,15 +19,36 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import Signer, ed25519, seal, sha256_json
-from .canon import body, canonical
-from .delegation import HEX_PUBKEY, SAFE_ID, evaluate_delegation
+from .canon import canonical
+from .delegation import SAFE_ID, evaluate_delegation
+from .pqc import (
+    LEGACY_ALGORITHM,
+    PQ_ALGORITHMS,
+    PQ_ALGORITHM,
+    PQ_OUTCOME_FORMAT,
+    PQ_REVOCATIONS_FORMAT,
+    PQ_ROOT_ALGORITHM,
+    PQSigner,
+    PQUnavailable,
+    _reject_json_constant,
+    _unique_pairs,
+    build_keyring,
+    is_keyring,
+    is_valid_key_id,
+    load_keyring,
+    make_keyring_entry,
+    resolve_trust,
+    signature_valid,
+    trust_algorithm,
+)
 
 FORMAT = "agent-receipts/outcome-v1"
 REVOCATIONS_FORMAT = "agent-receipts/revocations-v1"
-VERIFIABLE_FORMATS = (FORMAT, REVOCATIONS_FORMAT)
+VERIFIABLE_FORMATS = frozenset((FORMAT, REVOCATIONS_FORMAT, PQ_OUTCOME_FORMAT, PQ_REVOCATIONS_FORMAT))
 ID = re.compile(r"^[A-Za-z0-9_:/.-]{1,128}$")
 MAX_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_REQUEST_BYTES = 64 * 1024
+PQ_MAX_REQUEST_BYTES = 128 * 1024  # accommodates bounded five-record PQ delegation chains
 MAX_ATTEMPTS = 4
 SAFE_RECORD_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 PENDING_TTL_SECONDS = 30.0
@@ -48,16 +69,12 @@ def iso_utc(ts: dt.datetime) -> str:
     return ts.astimezone(dt.timezone.utc).isoformat(timespec="microseconds")
 
 
-def _reject_json_constant(token: str):
-    raise ValueError(f"non-standard JSON constant: {token}")
-
-
 def load_json(path, max_bytes=MAX_SOURCE_BYTES):
     with Path(path).open("rb") as f:
         raw = f.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError("source exceeds size limit")
-    return json.loads(raw, parse_constant=_reject_json_constant)
+    return json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
 
 
 def private_file(path, text):
@@ -66,16 +83,34 @@ def private_file(path, text):
         f.write(text + "\n")
 
 
-def initialize(home: Path, demo=False):
+def _atomic_private_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp." + secrets.token_hex(4))
+    fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def initialize(home: Path, demo=False, *, algorithm=PQ_ALGORITHM):
+    if algorithm not in (PQ_ALGORITHM, PQ_ROOT_ALGORITHM, LEGACY_ALGORITHM):
+        raise ValueError("unknown signing algorithm")
+    signer = PQSigner.generate(algorithm=algorithm) if algorithm in PQ_ALGORITHMS else Signer.generate_legacy_ed25519()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (home / "config.json").exists():
         raise FileExistsError("existing configuration; refusing to overwrite")
     for name in ("submit.token", "admin.token"):
         private_file(home / name, secrets.token_urlsafe(32))
-    private_file(home / "evidence.key", secrets.token_hex(32))
-    signer = Signer.from_file(home / "evidence.key")
-    private_file(home / "evidence.pub", signer.public_hex)
-    cfg = {"monthly_limit": 10000, "workflows": {}}
+    private_file(home / "evidence.key", signer.key_file_text())
+    private_file(home / "evidence.pub", signer.trust_key)
+    if algorithm in PQ_ALGORITHMS:
+        keys_dir = home / "keys"
+        keys_dir.mkdir(exist_ok=True, mode=0o700)
+        private_file(keys_dir / f"{signer.key_id}.key", signer.key_file_text())
+        kid, entry = make_keyring_entry(actor="service", trust_key=signer.trust_key, status="active")
+        private_file(home / "keyring.json", json.dumps(build_keyring({kid: entry}), indent=2))
+    cfg = {"monthly_limit": 10000, "workflows": {}, "require_pq_delegation": algorithm in PQ_ALGORITHMS}
     if demo:
         cfg["workflows"] = {
             "cancel_subscription": {
@@ -190,7 +225,10 @@ def read_source(home, source, record_id):
             raw = resp.read(MAX_SOURCE_BYTES + 1)
         if len(raw) > MAX_SOURCE_BYTES:
             raise ValueError("response exceeds size limit")
-        return pointer(json.loads(raw, parse_constant=_reject_json_constant), source.get("record_pointer", ""))
+        return pointer(
+            json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs),
+            source.get("record_pointer", ""),
+        )
     raise ValueError("unknown source kind")
 
 
@@ -220,19 +258,56 @@ def compare(home, workflow, record_id, expected):
     return status, details
 
 
-def signature_ok(receipt, pinned_public_key, *, allowed_formats=VERIFIABLE_FORMATS):
+def _purpose_for_format(fmt: str | None) -> str | None:
+    if fmt == PQ_OUTCOME_FORMAT:
+        return "outcome"
+    if fmt == PQ_REVOCATIONS_FORMAT:
+        return "revocations"
+    return None
+
+
+def signature_ok(receipt, pinned_public_key, *, allowed_formats=VERIFIABLE_FORMATS, expected_purpose=None):
+    """Verify an outcome or revocations receipt against a pinned key string or keyring-v1.
+
+    Strictly enforces `allowed_formats` so `outcome-v2` cannot cross-verify as `revocations-v2`
+    or vice versa. `PQUnavailable` (RuntimeError) propagates loudly rather than returning False.
+    """
     try:
-        if not isinstance(receipt, dict) or not isinstance(pinned_public_key, str) or not HEX_PUBKEY.fullmatch(pinned_public_key):
+        if not isinstance(receipt, dict):
             return False
-        sig = receipt.get("sig")
-        if not isinstance(sig, str) or len(sig) != 128 or not all(c in "0123456789abcdefABCDEF" for c in sig):
+        fmt = receipt.get("format")
+        if fmt not in allowed_formats or fmt not in VERIFIABLE_FORMATS:
             return False
-        if receipt.get("format") not in allowed_formats:
-            return False
-        return (receipt["key"].lower() == pinned_public_key.lower()
-                and ed25519.verify(bytes.fromhex(pinned_public_key), body(receipt), bytes.fromhex(sig)))
+        if is_keyring(pinned_public_key):
+            pub_key, status = resolve_trust(pinned_public_key, actor="service", record=receipt)
+            if pub_key is None or status == "revoked":
+                return False
+        else:
+            pub_key = pinned_public_key
+        purpose = expected_purpose if expected_purpose is not None else _purpose_for_format(fmt)
+        return signature_valid(
+            receipt,
+            pub_key,
+            expected_purpose=purpose,
+            allowed_formats=allowed_formats,
+        )
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def _validate_trusted_issuer_entry(issuer_id: str, value, require_pq: bool) -> bool:
+    if not isinstance(issuer_id, str) or not SAFE_ID.fullmatch(issuer_id):
+        return False
+    if isinstance(value, str):
+        alg = trust_algorithm(value)
+        if alg is None:
+            return False
+        if require_pq and alg not in PQ_ALGORITHMS:
+            return False
+        if alg == LEGACY_ALGORITHM and ed25519.is_weak_public_key(bytes.fromhex(value)):
+            return False
+        return True
+    return False
 
 
 class Store:
@@ -240,26 +315,27 @@ class Store:
         self.home, self.clock = Path(home).resolve(), clock
         self.lease_ttl_seconds = float(lease_ttl_seconds)
         self._inflight_lock = threading.Lock()
+        self._key_lock = threading.Lock()
         self._inflight: dict[str, threading.Event] = {}
         cfg = load_json(self.home / "config.json")
         self.limit = cfg["monthly_limit"]
         self.workflows = cfg["workflows"]
         self.trusted_issuers = cfg.get("trusted_issuers", {})
+        self.require_pq_delegation = cfg.get("require_pq_delegation", False)
+        if type(self.require_pq_delegation) is not bool:
+            raise ValueError("require_pq_delegation must be boolean")
         if type(self.limit) is not int or not 1 <= self.limit <= 10_000_000:
             raise ValueError("monthly_limit must be a positive integer up to 10 million")
         if not isinstance(self.workflows, dict):
             raise ValueError("workflows must be an object")
-        if not isinstance(self.trusted_issuers, dict):
-            raise ValueError("trusted_issuers must be an object mapping issuer id to hex public key")
-        for issuer_id, pubhex in self.trusted_issuers.items():
-            if (
-                not isinstance(issuer_id, str)
-                or not SAFE_ID.fullmatch(issuer_id)
-                or not isinstance(pubhex, str)
-                or not HEX_PUBKEY.fullmatch(pubhex)
-                or ed25519.is_weak_public_key(bytes.fromhex(pubhex))
-            ):
-                raise ValueError(f"invalid trusted_issuer entry: {issuer_id!r}")
+        if is_keyring(self.trusted_issuers):
+            load_keyring(self.trusted_issuers)
+        elif isinstance(self.trusted_issuers, dict):
+            for issuer_id, pubhex in self.trusted_issuers.items():
+                if not _validate_trusted_issuer_entry(issuer_id, pubhex, self.require_pq_delegation):
+                    raise ValueError(f"invalid trusted_issuer entry: {issuer_id!r}")
+        else:
+            raise ValueError("trusted_issuers must be an object mapping issuer id to trust key or keyring-v1")
         for key, wf in self.workflows.items():
             if not ID.fullmatch(key) or not isinstance(wf, dict) or not isinstance(wf.get("fields"), dict) or not wf["fields"]:
                 raise ValueError("invalid workflow configuration")
@@ -274,14 +350,34 @@ class Store:
             req_del = wf.get("require_delegation", False)
             if not isinstance(req_del, bool):
                 raise ValueError(f"require_delegation must be a boolean for workflow {key!r}")
-            if req_del and not self.trusted_issuers:
+            has_issuers = bool(self.trusted_issuers.get("keys")) if is_keyring(self.trusted_issuers) else bool(self.trusted_issuers)
+            if req_del and not has_issuers:
                 raise ValueError(f"workflow {key!r} requires delegation but trusted_issuers is empty")
             for name, rule in wf["fields"].items():
                 if not ID.fullmatch(name) or not isinstance(rule, dict) or not isinstance(rule.get("pointer"), str):
                     raise ValueError("invalid field configuration")
         self.signer = Signer.from_file(self.home / "evidence.key")
-        if (self.home / "evidence.pub").read_text().strip() != self.signer.public_hex:
+        is_pq = self.signer.algorithm in PQ_ALGORITHMS
+        self.max_request_bytes = PQ_MAX_REQUEST_BYTES if is_pq else MAX_REQUEST_BYTES
+        self.outcome_format = PQ_OUTCOME_FORMAT if is_pq else FORMAT
+        self.revocations_format = PQ_REVOCATIONS_FORMAT if is_pq else REVOCATIONS_FORMAT
+        # Existing legacy homes retain their key; PQ homes cannot opt into legacy delegation.
+        if is_pq and not self.require_pq_delegation:
+            raise ValueError("PQ evidence home requires PQ delegation policy")
+        if (self.home / "evidence.pub").read_text().strip() != self.signer.trust_key:
             raise ValueError("evidence key mismatch")
+        self.keyring_path = self.home / "keyring.json"
+        if is_pq:
+            if self.keyring_path.exists():
+                self.keyring = load_keyring(self.keyring_path)
+            else:
+                kid, entry = make_keyring_entry(actor="service", trust_key=self.signer.trust_key, status="active")
+                self.keyring = build_keyring({kid: entry})
+                _atomic_private_write(self.keyring_path, json.dumps(self.keyring, indent=2))
+            if self.signer.key_id not in self.keyring["keys"]:
+                raise ValueError("active evidence key is missing from keyring")
+        else:
+            self.keyring = None
         self.submit_token = (self.home / "submit.token").read_text().strip()
         self.admin_token = (self.home / "admin.token").read_text().strip()
         if min(len(self.submit_token), len(self.admin_token)) < 32 or self.submit_token == self.admin_token:
@@ -333,7 +429,10 @@ class Store:
                 db.execute("ALTER TABLE actions ADD COLUMN lease_token TEXT")
             if "lease_expires" not in cols:
                 db.execute("ALTER TABLE actions ADD COLUMN lease_expires TEXT")
-        os.chmod(self.db, 0o600)
+        try:
+            os.chmod(self.db, 0o600)
+        except OSError:
+            pass
 
     @contextmanager
     def connect(self):
@@ -346,6 +445,98 @@ class Store:
                 yield db
         finally:
             db.close()
+
+    def rotate_key(self, *, algorithm: str = PQ_ALGORITHM, reason: str = "scheduled_rotation") -> dict:
+        """Rotate the active PQ signing key while marking the previous key `verify_only`.
+
+        Historical receipts signed under prior `verify_only` keys continue verifying cleanly.
+        """
+        if self.signer.algorithm not in PQ_ALGORITHMS:
+            raise ServiceError(400, "key_rotation_requires_pq_home")
+        if algorithm not in PQ_ALGORITHMS:
+            raise ServiceError(400, "unsupported_algorithm")
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 256:
+            raise ServiceError(400, "invalid_reason")
+        with self._key_lock:
+            new_signer = PQSigner.generate(algorithm=algorithm)
+            ts = iso_utc(self.clock())
+            old_kid = self.signer.key_id
+            keys_dir = self.home / "keys"
+            keys_dir.mkdir(exist_ok=True, mode=0o700)
+            key_path = keys_dir / f"{new_signer.key_id}.key"
+            if not key_path.exists():
+                private_file(key_path, new_signer.key_file_text())
+            new_keys = {k: dict(v) for k, v in self.keyring["keys"].items()}
+            for kid, entry in new_keys.items():
+                if entry.get("status") == "active":
+                    entry["status"] = "verify_only"
+                    entry["not_after"] = ts
+                    entry["reason"] = reason.strip()
+            new_kid, new_entry = make_keyring_entry(
+                actor="service",
+                trust_key=new_signer.trust_key,
+                status="active",
+                not_before=ts,
+            )
+            new_keys[new_kid] = new_entry
+            new_ring = build_keyring(new_keys)
+            _atomic_private_write(self.keyring_path, json.dumps(new_ring, indent=2))
+            _atomic_private_write(self.home / "evidence.key", new_signer.key_file_text())
+            _atomic_private_write(self.home / "evidence.pub", new_signer.trust_key)
+            self.keyring = new_ring
+            self.signer = new_signer
+            return {
+                "old_key_id": old_kid,
+                "new_key_id": new_kid,
+                "algorithm": new_signer.algorithm,
+                "public_key": new_signer.trust_key,
+                "rotated_at": ts,
+                "reason": reason.strip(),
+            }
+
+    def revoke_key(self, key_id: str, reason: str = "key_compromised") -> dict:
+        """Mark a PQ signing key as `revoked` in the service keyring."""
+        if self.keyring is None:
+            raise ServiceError(400, "key_revocation_requires_pq_home")
+        if not is_valid_key_id(key_id):
+            raise ServiceError(400, "invalid_key_id")
+        if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 256:
+            raise ServiceError(400, "invalid_reason")
+        with self._key_lock:
+            if key_id not in self.keyring["keys"]:
+                raise ServiceError(404, "unknown_key_id")
+            ts = iso_utc(self.clock())
+            new_keys = {k: dict(v) for k, v in self.keyring["keys"].items()}
+            entry = new_keys[key_id]
+            already = entry.get("status") == "revoked"
+            if not already:
+                entry["status"] = "revoked"
+                entry["revoked_at"] = ts
+                entry["reason"] = reason.strip()
+                new_ring = build_keyring(new_keys)
+                _atomic_private_write(self.keyring_path, json.dumps(new_ring, indent=2))
+                self.keyring = new_ring
+            return {
+                "key_id": key_id,
+                "status": "revoked",
+                "revoked_at": entry["revoked_at"],
+                "reason": entry.get("reason"),
+                "already_revoked": already,
+            }
+
+    def verify_evidence(self, receipt: dict, *, allowed_formats=None) -> dict:
+        """Verify an outcome/revocations receipt against the service keyring (or legacy pubkey)."""
+        allowed = allowed_formats if allowed_formats is not None else (self.outcome_format,)
+        if self.keyring is not None:
+            pub_key, status = resolve_trust(self.keyring, actor="service", record=receipt)
+            if pub_key is None:
+                return {"valid": False, "code": "untrusted_key", "key_status": None}
+            if status == "revoked":
+                return {"valid": False, "code": "key_revoked", "key_status": "revoked"}
+            ok = signature_ok(receipt, pub_key, allowed_formats=allowed)
+            return {"valid": ok, "code": "ok" if ok else "bad_signature", "key_status": status}
+        ok = signature_ok(receipt, self.signer.trust_key, allowed_formats=allowed)
+        return {"valid": ok, "code": "ok" if ok else "bad_signature", "key_status": "active"}
 
     def _register_inflight(self, action_id: str) -> threading.Event:
         with self._inflight_lock:
@@ -395,7 +586,7 @@ class Store:
             if "chain" in del_obj and not isinstance(del_obj["chain"], list):
                 raise ServiceError(400, "invalid_delegation_envelope")
         try:
-            if len(canonical(req)) > MAX_REQUEST_BYTES:
+            if len(canonical(req)) > self.max_request_bytes:
                 raise ServiceError(413, "request_too_large")
         except (TypeError, ValueError):
             raise ServiceError(400, "invalid_json_values")
@@ -430,8 +621,11 @@ class Store:
         with self.connect() as db:
             rows = db.execute("SELECT mandate_id, revoked_at, reason FROM revocations ORDER BY revoked_at, mandate_id").fetchall()
         items = [{"mandate_id": r["mandate_id"], "revoked_at": r["revoked_at"], "reason": r["reason"]} for r in rows]
-        return seal({"format": REVOCATIONS_FORMAT, "as_of": iso_utc(self.clock()),
-                     "revocations": items}, self.signer)
+        with self._key_lock:
+            return seal(
+                {"format": self.revocations_format, "as_of": iso_utc(self.clock()), "revocations": items},
+                self.signer,
+            )
 
     def _revoked_id_set(self) -> set[str]:
         with self.connect() as db:
@@ -458,7 +652,14 @@ class Store:
                         (req["action_id"],),
                     ).fetchone()
                     if previous is not None:
-                        return {"done": True, "result": {"receipt": json.loads(previous["evidence"]), "reused": True, "usage": self.usage(db)}}
+                        return {
+                            "done": True,
+                            "result": {
+                                "receipt": json.loads(previous["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs),
+                                "reused": True,
+                                "usage": self.usage(db),
+                            },
+                        }
                     if row["state"] == "finalized":
                         raise ServiceError(500, "missing_finalized_receipt")
                     # Initial attempt is pending (no committed receipt yet): reclaim if lease expired, else wait briefly.
@@ -498,7 +699,7 @@ class Store:
             row = db.execute("SELECT * FROM actions WHERE action_id=?", (action_id,)).fetchone()
             if not row:
                 raise ServiceError(404, "unknown_action")
-            req = json.loads(row["request"])
+            req = json.loads(row["request"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
             wf = self.validate(req)
             if row["state"] == "pending":
                 if row["lease_expires"] and row["lease_expires"] > ts_iso:
@@ -531,22 +732,27 @@ class Store:
                 (req["action_id"],),
             ).fetchone()
             attempt = (prev["attempt"] if prev else 0) + 1
+            prev_obj = (
+                json.loads(prev["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
+                if prev else None
+            )
             payload = {
-                "format": FORMAT,
+                "format": self.outcome_format,
                 "action_id": req["action_id"],
                 "workflow": req["workflow"],
                 "record_id_sha256": sha256_json(req["record_id"]),
                 "request_sha256": sha256_json(req),
                 "workflow_sha256": sha256_json(wf),
                 "attempt": attempt,
-                "previous_receipt_sha256": sha256_json(json.loads(prev["evidence"])) if prev else None,
+                "previous_receipt_sha256": sha256_json(prev_obj) if prev_obj is not None else None,
                 "checked_at": iso_utc(self.clock()),
                 "status": status,
                 "checks": details,
             }
             if auth_evidence is not None:
                 payload["authorization"] = auth_evidence
-            receipt = seal(payload, self.signer)
+            with self._key_lock:
+                receipt = seal(payload, self.signer)
             db.execute(
                 "INSERT INTO receipts VALUES (?, ?, ?, ?, ?)",
                 (req["action_id"], attempt, receipt["checked_at"], status, canonical(receipt).decode()),
@@ -588,6 +794,7 @@ class Store:
                     trusted_issuers=self.trusted_issuers,
                     revoked_ids=self._revoked_id_set(),
                     now=self.clock(),
+                    require_pq=self.require_pq_delegation,
                 )
             # Phase 2b: Destination-system reconciliation ONLY if authorized (zero external I/O on denial).
             if auth_evidence is not None and auth_evidence["decision"] != "authorized":
@@ -615,11 +822,17 @@ class Store:
             exceptions = []
             for row in db.execute(query + " AND r.status<>'match' ORDER BY r.created DESC,r.action_id LIMIT ? OFFSET ?",
                                   (cutoff, limit, offset)):
-                receipt = json.loads(row["evidence"])
-                item = {"action_id": row["action_id"], "checked_at": row["created"],
-                        "status": row["status"], "workflow": receipt["workflow"],
-                        "checks": receipt["checks"],
-                        "signature_valid": signature_ok(receipt, self.signer.public_hex, allowed_formats=(FORMAT,))}
+                receipt = json.loads(row["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
+                ver = self.verify_evidence(receipt, allowed_formats=(self.outcome_format,))
+                item = {
+                    "action_id": row["action_id"],
+                    "checked_at": row["created"],
+                    "status": row["status"],
+                    "workflow": receipt["workflow"],
+                    "checks": receipt["checks"],
+                    "signature_valid": ver["valid"],
+                    "signature_code": ver["code"],
+                }
                 if "authorization" in receipt:
                     item["authorization"] = {
                         "decision": receipt["authorization"]["decision"],
@@ -639,7 +852,7 @@ class Store:
             rows = db.execute("SELECT evidence FROM receipts WHERE action_id=? ORDER BY attempt", (action_id,)).fetchall()
             if not rows:
                 raise ServiceError(404, "unknown_action")
-            return [json.loads(row["evidence"]) for row in rows]
+            return [json.loads(row["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs) for row in rows]
 
 
 def create_app(home=None, clock=now):
@@ -667,10 +880,10 @@ def create_app(home=None, clock=now):
         data = bytearray()
         async for chunk in request.stream():
             data.extend(chunk)
-            if len(data) > MAX_REQUEST_BYTES:
+            if len(data) > store.max_request_bytes:
                 raise ServiceError(413, "request_too_large")
         try:
-            return json.loads(data, parse_constant=_reject_json_constant)
+            return json.loads(data, parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
         except (ValueError, UnicodeError):
             raise ServiceError(400, "invalid_json")
 
@@ -722,7 +935,43 @@ def create_app(home=None, clock=now):
     @app.get("/api/public-key")
     def key(request: Request):
         auth(request, admin=True)
-        return {"public_key": store.signer.public_hex}
+        out = {"public_key": store.signer.trust_key, "algorithm": store.signer.algorithm}
+        if store.signer.key_id:
+            out["key_id"] = store.signer.key_id
+        return out
+
+    @app.get("/api/keyring")
+    def keyring(request: Request):
+        auth(request, admin=True)
+        if store.keyring is None:
+            raise ServiceError(400, "keyring_requires_pq_home")
+        return store.keyring
+
+    @app.post("/api/keys/rotate")
+    async def rotate(request: Request):
+        from starlette.concurrency import run_in_threadpool
+        auth(request, admin=True)
+        req = await parse(request)
+        if not isinstance(req, dict) or not set(req).issubset({"algorithm", "reason"}):
+            raise ServiceError(400, "invalid_request")
+        return await run_in_threadpool(
+            store.rotate_key,
+            algorithm=req.get("algorithm", PQ_ALGORITHM),
+            reason=req.get("reason", "scheduled_rotation"),
+        )
+
+    @app.post("/api/keys/revoke")
+    async def revoke_key_route(request: Request):
+        from starlette.concurrency import run_in_threadpool
+        auth(request, admin=True)
+        req = await parse(request)
+        if not isinstance(req, dict) or "key_id" not in req or not set(req).issubset({"key_id", "reason"}):
+            raise ServiceError(400, "invalid_request")
+        return await run_in_threadpool(
+            store.revoke_key,
+            req["key_id"],
+            req.get("reason", "key_compromised"),
+        )
 
     @app.get("/", response_class=HTMLResponse)
     def dashboard():
@@ -765,25 +1014,37 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
     init = sub.add_parser("init")
     init.add_argument("--demo", action="store_true")
+    init.add_argument("--algorithm", choices=[PQ_ALGORITHM, PQ_ROOT_ALGORITHM, LEGACY_ALGORITHM], default=PQ_ALGORITHM)
     serve = sub.add_parser("serve")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8765)
     verify = sub.add_parser("verify")
     verify.add_argument("receipt")
-    verify.add_argument("--public-key", required=True)
+    verify.add_argument("--public-key")
+    verify.add_argument("--keyring")
+    verify.add_argument("--kind", choices=["any", "outcome", "revocations"], default="any")
     args = parser.parse_args()
     home = Path(args.home)
     if args.command == "init":
-        initialize(home, args.demo)
+        initialize(home, args.demo, algorithm=args.algorithm)
         print("Initialized. Keep the tokens and signing key private.")
     elif args.command == "serve":
         import uvicorn
         uvicorn.run(create_app(home), host=args.host, port=args.port, access_log=False)
     elif args.command == "verify":
         try:
+            if bool(args.public_key) == bool(args.keyring):
+                raise ValueError("pass exactly one of --public-key or --keyring")
             record = load_json(args.receipt)
-            valid = signature_ok(record, Path(args.public_key).read_text().strip())
-        except (OSError, ValueError):
+            pinned = load_keyring(args.keyring) if args.keyring else Path(args.public_key).read_text().strip()
+            if args.kind == "outcome":
+                allowed = frozenset((FORMAT, PQ_OUTCOME_FORMAT))
+            elif args.kind == "revocations":
+                allowed = frozenset((REVOCATIONS_FORMAT, PQ_REVOCATIONS_FORMAT))
+            else:
+                allowed = VERIFIABLE_FORMATS
+            valid = signature_ok(record, pinned, allowed_formats=allowed)
+        except (OSError, ValueError, PQUnavailable):
             valid = False
         print("VALID" if valid else "INVALID")
         sys.exit(0 if valid else 1)

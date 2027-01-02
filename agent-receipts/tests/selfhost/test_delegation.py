@@ -20,6 +20,7 @@ if HAVE_SELFHOST_HTTP:
 
 from agent_receipts import Signer, sha256_json  # noqa: E402
 from agent_receipts.delegation import evaluate_delegation, issue_mandate  # noqa: E402
+from agent_receipts.pqc import PQ_REVOCATIONS_FORMAT  # noqa: E402
 from agent_receipts.selfhost import Store, create_app, initialize, signature_ok  # noqa: E402
 
 
@@ -36,7 +37,7 @@ class DelegationTests(unittest.TestCase):
         self.clock_now = dt.datetime(2026, 12, 23, 12, 0, 0, tzinfo=dt.timezone.utc)
 
         cfg = json.loads((self.home / "config.json").read_text())
-        cfg["trusted_issuers"] = {"ops-admin@acme.test": self.root_signer.public_hex}
+        cfg["trusted_issuers"] = {"ops-admin@acme.test": self.root_signer.trust_key}
         cfg["workflows"]["refund"]["require_delegation"] = True
         (self.home / "config.json").write_text(json.dumps(cfg))
 
@@ -85,13 +86,13 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(ok["status"], "match")
         self.assertEqual(ok["authorization"]["decision"], "authorized")
         self.assertEqual(ok["authorization"]["reasons"], [])
-        self.assertTrue(signature_ok(ok, self.store.signer.public_hex))
+        self.assertTrue(signature_ok(ok, self.store.signer.trust_key))
 
         # refund-002 is pending/2400 -> authorized does NOT mask destination mismatch
         mm = self.store.run(self._req("mm-1", "refund-002", 2400, mandate=m))["receipt"]
         self.assertEqual(mm["status"], "mismatch")
         self.assertEqual(mm["authorization"]["decision"], "authorized")
-        self.assertTrue(signature_ok(mm, self.store.signer.public_hex))
+        self.assertTrue(signature_ok(mm, self.store.signer.trust_key))
 
     def test_missing_mandate_denied_with_zero_source_read(self):
         with patch("agent_receipts.selfhost.read_source", side_effect=AssertionError("destination read must not run on denial")):
@@ -104,7 +105,7 @@ class DelegationTests(unittest.TestCase):
         self.assertEqual(rec["status"], "denied")
         self.assertEqual(rec["authorization"]["decision"], "denied")
         self.assertIn("actor_missing_or_invalid", rec["authorization"]["reasons"])
-        self.assertTrue(signature_ok(rec, self.store.signer.public_hex))
+        self.assertTrue(signature_ok(rec, self.store.signer.trust_key))
 
     def test_untrusted_issuer_and_tampered_mandate_denied(self):
         bad_issuer = self._mandate(signer=self.rogue_signer, issuer="rogue@evil.test")
@@ -195,9 +196,9 @@ class DelegationTests(unittest.TestCase):
 
         # Signed revocation snapshot and report include denied exceptions
         snap = self.client.get("/api/revocations", headers=self.admin).json()
-        self.assertEqual(snap["format"], "agent-receipts/revocations-v1")
+        self.assertEqual(snap["format"], PQ_REVOCATIONS_FORMAT)
         self.assertEqual(snap["revocations"][0]["mandate_id"], "m-rev-001")
-        self.assertTrue(signature_ok(snap, self.store.signer.public_hex))
+        self.assertTrue(signature_ok(snap, self.store.signer.trust_key))
         snap_path = self.home / "revocations_snapshot.json"
         snap_path.write_text(json.dumps(snap), encoding="utf-8")
         cli_ok = subprocess.run(
@@ -223,7 +224,7 @@ class DelegationTests(unittest.TestCase):
         parent = self._mandate(
             mandate_id="m-parent",
             subject="svc:refund-orchestrator",
-            subject_key=self.mid_signer.public_hex,
+            subject_key=self.mid_signer.trust_key,
             workflows=["refund", "order_update"],
             constraints={"max_values": {"amount_cents": 5000}, "record_id_prefix": "refund-"},
         )
@@ -287,20 +288,20 @@ class DelegationTests(unittest.TestCase):
     def test_multi_trusted_issuer_chain_truncation_denied(self):
         carol_signer = Signer.generate()
         trusted = {
-            "ops-admin@acme.test": self.root_signer.public_hex,
-            "svc:mid": self.mid_signer.public_hex,
+            "ops-admin@acme.test": self.root_signer.trust_key,
+            "svc:mid": self.mid_signer.trust_key,
         }
         m_parent = self._mandate(
             mandate_id="m-root-trunc",
             subject="svc:mid",
-            subject_key=self.mid_signer.public_hex,
+            subject_key=self.mid_signer.trust_key,
         )
         m_mid = issue_mandate(
             signer=self.mid_signer,
             mandate_id="m-mid-trunc",
             issuer="svc:mid",
             subject="svc:carol",
-            subject_key=carol_signer.public_hex,
+            subject_key=carol_signer.trust_key,
             workflows=["refund"],
             issued_at="2026-12-23T11:15:00Z",
             not_before="2026-12-23T11:15:00Z",
@@ -352,7 +353,7 @@ class DelegationTests(unittest.TestCase):
                 "record_id_prefix": "refund-",
             }
         )
-        trusted = {"ops-admin@acme.test": self.root_signer.public_hex}
+        trusted = {"ops-admin@acme.test": self.root_signer.trust_key}
         for bad_num in (float("nan"), float("inf"), float("-inf")):
             res = evaluate_delegation(
                 actor="agent:refund-bot", workflow="refund", record_id="refund-001",

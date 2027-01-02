@@ -29,7 +29,7 @@ class Adapter(unittest.TestCase):
     def go(self, error_key):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "r.jsonl"
-            s = Signer.generate()
+            s = Signer.generate_legacy_ed25519()
 
             async def run():
                 rs = RecordedSession(FakeSession(error_key), Recorder(p, signer=s, actor="a"),
@@ -46,7 +46,7 @@ class Adapter(unittest.TestCase):
             self.assertEqual([r.get("status") for r in recs[1:3]], ["ok", "error"])
             self.assertIn("boom", recs[2]["error"])
             self.assertEqual(recs[1]["sources"], ["x"])
-            self.assertTrue(verify(p, trusted={"a": s.public_hex}, anchor=anchor).ok)
+            self.assertTrue(verify(p, trusted={"a": s.public_hex}, anchor=anchor, require_pq=False).ok)
             self.assertEqual(rr.codes(), {"replay_match"})
 
     def test_mcp1_isError(self):

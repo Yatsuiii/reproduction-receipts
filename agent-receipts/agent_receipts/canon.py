@@ -1,4 +1,4 @@
-"""Canonical JSON bytes and digests, as defined in FORMAT.md."""
+"""Canonical JSON bytes and digests, as defined in FORMAT.md and PQC.md."""
 from __future__ import annotations
 
 import hashlib
@@ -19,4 +19,12 @@ def body(record: dict) -> bytes:
 
 
 def record_hash(record: dict) -> str:
+    """Hash a record for chaining and anchors.
+
+    For v1 PQ receipts (`agent-receipts/1`), SHA-256 covers the full canonical record
+    including `sig` (fixing v0's excluded-signature omission while keeping SHA-256
+    consistent across digests and delegation hashes). Legacy v0 keeps SHA-256 over body().
+    """
+    if record.get("format") == "agent-receipts/1":
+        return hashlib.sha256(canonical(record)).hexdigest()
     return hashlib.sha256(body(record)).hexdigest()

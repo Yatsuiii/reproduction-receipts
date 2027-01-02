@@ -1,9 +1,12 @@
 """Pre-execution verifiable delegation and authority checks for Agent Receipts.
 
 Trust boundaries:
-- Verifies Ed25519 mandate signatures against administrator-pinned trusted_issuers,
-  subject identity binding, workflow scope, declarative numeric/allowlist/prefix policy
-  limits, UTC validity windows, monotonic sub-delegation attenuation, and local revocation.
+- Verifies ML-DSA-65 / ML-DSA-87 (or explicitly permitted legacy Ed25519) mandate signatures
+  against administrator-pinned trusted_issuers or keyring-v1, subject identity binding,
+  workflow scope, declarative numeric/allowlist/prefix policy limits, UTC validity windows,
+  monotonic sub-delegation attenuation, and local revocation.
+- Supports ML-DSA-87 root keys delegating to ML-DSA-65 operational keys while rejecting
+  classical/PQ mixing and enforcing exact algorithm match against pinned trust entries.
 - Does NOT prove the issuer private key was uncompromised, does NOT enforce limits inside
   an external system if an agent bypasses this gate directly, and does NOT constitute
   regulatory compliance or accredited certification.
@@ -15,8 +18,18 @@ import math
 import re
 from typing import Any
 
-from . import Signer, ed25519, seal, sha256_json
-from .canon import body, canonical
+from . import seal, sha256_json
+from .canon import canonical
+from .pqc import (
+    LEGACY_ALGORITHM,
+    PQ_ALGORITHMS,
+    PQ_DELEGATION_FORMAT,
+    SignerBase,
+    parse_trust_key,
+    resolve_trust,
+    signature_valid,
+    trust_algorithm,
+)
 
 DELEGATION_FORMAT = "agent-receipts/delegation-v1"
 MAX_CHAIN_DEPTH = 4
@@ -41,7 +54,7 @@ def parse_utc(value: Any) -> dt.datetime:
 
 def issue_mandate(
     *,
-    signer: Signer,
+    signer: SignerBase,
     mandate_id: str,
     issuer: str,
     subject: str,
@@ -53,9 +66,15 @@ def issue_mandate(
     subject_key: str | None = None,
     parent_mandate_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Mint and Ed25519-sign a portable delegation mandate."""
+    """Mint a portable mandate; the signer determines the format version.
+
+    ML-DSA-87 root keys may delegate to ML-DSA-65 or ML-DSA-87 subjects; ML-DSA-65 keys
+    may delegate to ML-DSA-65 subjects. Mixing classical Ed25519 and PQ is always rejected.
+    """
+    is_pq = signer.algorithm in PQ_ALGORITHMS
+    fmt = PQ_DELEGATION_FORMAT if is_pq else DELEGATION_FORMAT
     mandate: dict[str, Any] = {
-        "format": DELEGATION_FORMAT,
+        "format": fmt,
         "mandate_id": mandate_id,
         "issuer": issuer,
         "subject": subject,
@@ -66,28 +85,33 @@ def issue_mandate(
         "expires_at": expires_at,
     }
     if subject_key is not None:
-        mandate["subject_key"] = subject_key.lower()
+        sub_alg = trust_algorithm(subject_key)
+        if is_pq:
+            if sub_alg not in PQ_ALGORITHMS:
+                raise ValueError("PQ delegation subject key must use a PQ algorithm (ML-DSA-65 or ML-DSA-87)")
+            if signer.algorithm == "ML-DSA-65" and sub_alg == "ML-DSA-87":
+                raise ValueError("ML-DSA-65 issuer cannot delegate to ML-DSA-87 subject key")
+            _, raw_sub, _ = parse_trust_key(subject_key)
+            mandate["subject_key"] = f"{sub_alg}:{raw_sub.hex()}"
+        else:
+            if sub_alg != LEGACY_ALGORITHM:
+                raise ValueError("delegation subject key must have the same signing algorithm")
+            mandate["subject_key"] = subject_key.lower()
     if parent_mandate_sha256 is not None:
         mandate["parent_mandate_sha256"] = parent_mandate_sha256.lower()
     return seal(mandate, signer)
 
 
-def verify_mandate_signature(mandate: dict[str, Any], expected_key_hex: str) -> bool:
+def verify_mandate_signature(mandate: dict[str, Any], expected_key: str) -> bool:
+    """Verify mandate signature. `PQUnavailable` (RuntimeError) propagates loudly."""
     try:
-        if mandate.get("format") != DELEGATION_FORMAT:
+        if not isinstance(mandate, dict) or mandate.get("format") not in (DELEGATION_FORMAT, PQ_DELEGATION_FORMAT):
             return False
-        if not isinstance(expected_key_hex, str) or not HEX_PUBKEY.fullmatch(expected_key_hex):
-            return False
-        if not isinstance(mandate.get("key"), str) or not isinstance(mandate.get("sig"), str):
-            return False
-        if not HEX_PUBKEY.fullmatch(mandate["key"]) or not HEX_SIG.fullmatch(mandate["sig"]):
-            return False
-        if mandate["key"].lower() != expected_key_hex.lower():
-            return False
-        return ed25519.verify(
-            bytes.fromhex(expected_key_hex),
-            body(mandate),
-            bytes.fromhex(mandate["sig"]),
+        return signature_valid(
+            mandate,
+            expected_key,
+            expected_purpose="delegation" if mandate.get("format") == PQ_DELEGATION_FORMAT else None,
+            allowed_formats=(DELEGATION_FORMAT, PQ_DELEGATION_FORMAT),
         )
     except (KeyError, TypeError, ValueError):
         return False
@@ -97,8 +121,11 @@ def _validate_mandate_shape(mandate: Any) -> list[str]:
     if not isinstance(mandate, dict):
         return ["mandate_malformed"]
     reasons: list[str] = []
-    if mandate.get("format") != DELEGATION_FORMAT:
+    fmt = mandate.get("format")
+    if fmt not in (DELEGATION_FORMAT, PQ_DELEGATION_FORMAT):
         reasons.append("mandate_format_invalid")
+    if fmt == PQ_DELEGATION_FORMAT and "key" in mandate:
+        reasons.append("mandate_malformed")
     for field in ("mandate_id", "issuer", "subject"):
         val = mandate.get(field)
         if not isinstance(val, str) or not SAFE_ID.fullmatch(val):
@@ -132,8 +159,14 @@ def _validate_mandate_shape(mandate: Any) -> list[str]:
         if "record_id_prefix" in constraints:
             if not isinstance(constraints["record_id_prefix"], str) or not constraints["record_id_prefix"]:
                 reasons.append("mandate_malformed")
-    if "subject_key" in mandate and (not isinstance(mandate["subject_key"], str) or not HEX_PUBKEY.fullmatch(mandate["subject_key"])):
-        reasons.append("mandate_malformed")
+    if "subject_key" in mandate:
+        sub_alg = trust_algorithm(mandate["subject_key"])
+        if fmt == PQ_DELEGATION_FORMAT:
+            if sub_alg not in PQ_ALGORITHMS:
+                reasons.append("mandate_malformed")
+        elif fmt == DELEGATION_FORMAT:
+            if sub_alg != LEGACY_ALGORITHM:
+                reasons.append("mandate_malformed")
     if "parent_mandate_sha256" in mandate and (
         not isinstance(mandate["parent_mandate_sha256"], str) or not HEX_PUBKEY.fullmatch(mandate["parent_mandate_sha256"])
     ):
@@ -236,11 +269,16 @@ def evaluate_delegation(
     expected: dict[str, Any],
     mandate: dict[str, Any] | None,
     chain: list[dict[str, Any]] | None,
-    trusted_issuers: dict[str, str],
+    trusted_issuers: dict[str, Any],
     revoked_ids: set[str],
     now: dt.datetime,
+    require_pq: bool = True,
 ) -> dict[str, Any]:
-    """Fail-closed pre-execution authorization check returning portable signed-ready evidence."""
+    """Fail-closed pre-execution authorization check returning portable signed-ready evidence.
+
+    Defaults to `require_pq=True`. Both ML-DSA-65 and ML-DSA-87 (root -> ML-DSA-65 operational)
+    are accepted in PQ delegation chains; classical/PQ mixing is rejected.
+    """
     evaluated_at = now.astimezone(dt.timezone.utc).isoformat(timespec="microseconds")
     base = {
         "decision": "denied",
@@ -282,6 +320,8 @@ def evaluate_delegation(
         reasons.append("chain_depth_exceeded")
 
     full_chain = ancestors + [mandate]
+    if require_pq and any(not isinstance(m, dict) or m.get("format") != PQ_DELEGATION_FORMAT for m in full_chain):
+        reasons.append("legacy_delegation_disallowed")
     for item in ancestors:
         if _validate_mandate_shape(item):
             reasons.append("ancestor_malformed")
@@ -295,17 +335,25 @@ def evaluate_delegation(
     base["chain_mandate_ids"] = [m["mandate_id"] for m in full_chain]
     base["chain_sha256s"] = [sha256_json(m) for m in full_chain]
 
-    # 1. Verify root signature against pinned trusted_issuers
+    # 1. Verify root signature against pinned trusted_issuers (flat map or keyring-v1)
     root = full_chain[0]
-    root_key = trusted_issuers.get(root["issuer"])
+    root_key, root_key_status = resolve_trust(trusted_issuers, actor=root["issuer"], record=root)
     if not root_key:
         reasons.append("untrusted_issuer")
-    elif not verify_mandate_signature(root, root_key):
-        reasons.append("bad_signature")
+    else:
+        if root_key_status == "revoked":
+            reasons.append("key_revoked")
+        if not verify_mandate_signature(root, root_key):
+            reasons.append("bad_signature")
 
     # 2. Verify each ancestor link + monotonic attenuation + revocation + validity window
     for idx, parent in enumerate(full_chain[:-1]):
         child = full_chain[idx + 1]
+        if parent.get("format") != child.get("format"):
+            reasons.append("mixed_delegation_algorithm")
+        if parent.get("format") == PQ_DELEGATION_FORMAT and child.get("format") == PQ_DELEGATION_FORMAT:
+            if parent.get("algorithm") == "ML-DSA-65" and child.get("algorithm") == "ML-DSA-87":
+                reasons.append("mixed_delegation_algorithm")
         reasons.extend(_check_window(parent, now, prefix="ancestor_"))
         if parent["mandate_id"] in revoked_ids:
             reasons.append("ancestor_revoked")

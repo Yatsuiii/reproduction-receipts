@@ -21,7 +21,7 @@ class Decorator(unittest.TestCase):
     def test_keeps_signature_and_records(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "r.jsonl"
-            s = Signer.generate()
+            s = Signer.generate_legacy_ed25519()
             rec = Recorder(p, signer=s, actor="a")
 
             @receipted(rec, sources=["kb"], replayable=True, exclude=["ctx"])
@@ -44,10 +44,10 @@ class Decorator(unittest.TestCase):
             self.assertEqual(calls[0]["args"], {"query": "refund", "k": 3})       # ctx not recorded
             self.assertEqual(calls[0]["sources"], ["kb"])
             self.assertEqual(calls[1]["status"], "error")
-            self.assertTrue(verify(p, trusted={"a": s.public_hex}).ok)
+            self.assertTrue(verify(p, trusted={"a": s.public_hex}, require_pq=False).ok)
 
     def test_rejects_var_args(self):
-        rec = Recorder(Path(tempfile.mkdtemp()) / "r.jsonl", signer=Signer.generate(), actor="a")
+        rec = Recorder(Path(tempfile.mkdtemp()) / "r.jsonl", signer=Signer.generate_legacy_ed25519(), actor="a")
         self.addCleanup(rec.close)
         with self.assertRaises(TypeError):
             receipted(rec)(lambda *a: a)

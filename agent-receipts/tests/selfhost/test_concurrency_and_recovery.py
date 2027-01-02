@@ -52,6 +52,7 @@ class ConcurrencyAndRecoveryTests(unittest.TestCase):
         initialize(path)
         cfg = {
             "monthly_limit": monthly_limit,
+            "require_pq_delegation": True,
             "workflows": {
                 "refund": {
                     "source": {"kind": "rest", "url": f"http://127.0.0.1:{self.server.server_port}/{{id}}"},
@@ -154,7 +155,7 @@ class ConcurrencyAndRecoveryTests(unittest.TestCase):
             self.assertFalse(recovered["reused"])
             self.assertEqual(recovered["receipt"]["attempt"], 1)
             self.assertEqual(recovered["receipt"]["status"], "match")
-            self.assertTrue(signature_ok(recovered["receipt"], s.signer.public_hex))
+            self.assertTrue(signature_ok(recovered["receipt"], s.signer.trust_key))
             self.assertEqual(s.usage()["used"], 1)
 
             # Zombied worker attempting to finalize with old fencing lease_token is rejected

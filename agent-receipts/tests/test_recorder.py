@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ class Recording(Base):
         r = self.lines()[1]
         self.assertEqual((r["status"], r["result"], r["result_sha256"]), ("error", None, None))
         self.assertIn("ZeroDivisionError", r["error"])
-        self.assertTrue(verify(self.path, trusted=self.trusted).ok)
+        self.assertTrue(verify(self.path, trusted=self.trusted, require_pq=False).ok)
 
     def test_fence_blocks_and_records(self):
         ran = []
@@ -44,7 +45,7 @@ class Recording(Base):
         r = self.lines()[1]
         self.assertEqual(r["status"], "fenced")
         self.assertIn("v1", r["error"])
-        self.assertTrue(verify(self.path, trusted=self.trusted).ok)
+        self.assertTrue(verify(self.path, trusted=self.trusted, require_pq=False).ok)
         self.assertEqual(replay(self.path, {"send": lambda: None}).by_seq(), {"1": "not_replayable"})
 
     def test_fence_with_stalefence_premises(self):
@@ -66,7 +67,7 @@ class Recording(Base):
         self.assertIsNone(r["args"])
         self.assertIsNone(r["result"])
         self.assertEqual(len(r["args_sha256"]), 64)
-        self.assertTrue(verify(self.path, trusted=self.trusted).ok)
+        self.assertTrue(verify(self.path, trusted=self.trusted, require_pq=False).ok)
         self.assertEqual(replay(self.path, {"secret": lambda k: {"v": k * 2}}).by_seq(), {"1": "not_replayable"})
 
     def test_derived_from_must_be_earlier(self):
@@ -103,7 +104,7 @@ class Recording(Base):
             return rec.close()
 
         anchor = asyncio.run(go())
-        rep = verify(self.path, trusted=self.trusted, anchor=anchor)
+        rep = verify(self.path, trusted=self.trusted, anchor=anchor, require_pq=False)
         self.assertTrue(rep.ok, str(rep))
         self.assertEqual(rep.calls, 5)
         self.assertEqual(asyncio.run(areplay(self.path, {"t": tool})).codes(), {"replay_match"})
@@ -111,7 +112,7 @@ class Recording(Base):
 
     def test_unknown_actor_is_untrusted(self):
         Recorder(self.path, signer=self.signer, actor="a").close()
-        rep = verify(self.path, trusted={})
+        rep = verify(self.path, trusted={}, require_pq=False)
         self.assertFalse(rep.ok)
         self.assertEqual(rep.codes(), {"untrusted_key"})
 
@@ -122,16 +123,17 @@ class Cli(Base):
 
     def test_keygen_verify(self):
         key = Path(self.td.name) / "k"
-        pub = self.run_cli("keygen", str(key)).stdout.strip()
+        pub = self.run_cli("keygen", str(key), "--algorithm", "Ed25519").stdout.strip()
         self.assertEqual(len(pub), 64)
-        self.assertEqual(oct(key.stat().st_mode & 0o777), "0o600")
-        self.assertEqual(self.run_cli("keygen", str(key)).returncode, 2)
+        if os.name != "nt":
+            self.assertEqual(oct(key.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(self.run_cli("keygen", str(key), "--algorithm", "Ed25519").returncode, 2)
         rec = Recorder(self.path, signer=Signer.from_file(key), actor="me")
         rec.call("x", lambda: {"ok": 1}, {})
         anchor = rec.close()
-        ok = self.run_cli("verify", str(self.path), "--trust", f"me={pub}", "--anchor", anchor)
+        ok = self.run_cli("verify", str(self.path), "--allow-legacy-ed25519", "--trust", f"me={pub}", "--anchor", anchor)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-        bad = self.run_cli("verify", str(self.path), "--trust", f"me={'0' * 64}")
+        bad = self.run_cli("verify", str(self.path), "--allow-legacy-ed25519", "--trust", f"me={'0' * 64}")
         self.assertEqual(bad.returncode, 1)
         self.assertIn("untrusted_key", bad.stdout)
 

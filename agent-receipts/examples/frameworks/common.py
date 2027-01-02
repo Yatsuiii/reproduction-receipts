@@ -60,7 +60,7 @@ def score(framework: str, receipt: Path, native: list, public_hex: str, anchor: 
     trusted = {ACTOR: public_hex}
     recs = _lines(receipt)
     calls = [r for r in recs if r["type"] == "call"]
-    rep = verify(receipt, trusted=trusted, anchor=anchor)
+    rep = verify(receipt, trusted=trusted, anchor=anchor, require_pq=False)
     fid = {
         "receipt_statuses": [c["status"] for c in calls],
         "receipt_args_equal_plan": [c["args"] for c in calls] == [p["args"] for p in PLAN],
@@ -77,7 +77,7 @@ def score(framework: str, receipt: Path, native: list, public_hex: str, anchor: 
             exp = EXPECTED["tamper"][case]
             t = Path(td) / f"{case}.jsonl"
             t.write_text("".join(json.dumps(r) + "\n" for r in fn(copy.deepcopy(recs))), encoding="utf-8")
-            got = verify(t, trusted=trusted, anchor=None)
+            got = verify(t, trusted=trusted, anchor=None, require_pq=False)
             fn(copy.deepcopy(native), native=True)          # the baseline: nothing to check but that it parses
             row = {"receipt": {"passes": got.ok, "codes": sorted(got.codes())}, "native": {"passes": True}}
             missing = set(exp["receipt"]["detect"]) - set(got.codes())

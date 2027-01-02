@@ -56,7 +56,7 @@ class ServiceTests(unittest.TestCase):
                                        ("c", "missing", "inconclusive")]:
             out = self.check(self.request(action, record)).json()["receipt"]
             self.assertEqual(out["status"], status)
-            self.assertTrue(signature_ok(out, self.store.signer.public_hex))
+            self.assertTrue(signature_ok(out, self.store.signer.trust_key))
         report = self.client.get("/api/report", headers=self.admin).json()
         self.assertEqual(report["counts"], {"match": 1, "mismatch": 1, "inconclusive": 1})
         self.assertEqual(report["total_exceptions"], 2)
@@ -142,7 +142,7 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn(self.store.admin_token,self.client.get("/").text)
 
     def test_oversized_input_wrong_fields_and_record_id(self):
-        self.assertEqual(self.client.post("/api/checks",headers=self.submit,content=b"a"*66000).status_code,413)
+        self.assertEqual(self.client.post("/api/checks",headers=self.submit,content=b"a"*(self.store.max_request_bytes+100)).status_code,413)
         self.assertEqual(self.check(self.request(record="../etc")).status_code,400)
         self.assertEqual(self.check(self.request(expected={"status":"active"})).status_code,400)
         self.assertEqual(self.check(self.request("bad","refund-001","refund",{})).status_code,400)
@@ -152,9 +152,9 @@ class ServiceTests(unittest.TestCase):
         receipt = self.store.run(self.request())["receipt"]
         tampered = copy.deepcopy(receipt)
         tampered["status"]="mismatch"
-        self.assertFalse(signature_ok(tampered,self.store.signer.public_hex))
+        self.assertFalse(signature_ok(tampered,self.store.signer.trust_key))
         self.assertFalse(signature_ok(receipt,"0"*64))
-        self.assertTrue(signature_ok(receipt,self.store.signer.public_hex))
+        self.assertTrue(signature_ok(receipt,self.store.signer.trust_key))
 
     def test_snapshot_no_network_and_no_raw_record_in_output(self):
         with patch("urllib.request.build_opener", side_effect=AssertionError("network not expected")):
@@ -206,7 +206,7 @@ class RestTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d, patch.dict(os.environ,{"TEST_READ_TOKEN":"test-read-only"}):
                 path=Path(d)
                 initialize(path)
-                cfg={"monthly_limit":5,"workflows":{"refund":{
+                cfg={"monthly_limit":5,"require_pq_delegation":True,"workflows":{"refund":{
                     "source":{"kind":"rest","url":f"http://127.0.0.1:{server.server_port}/refund/{{id}}","bearer_env":"TEST_READ_TOKEN","record_pointer":"/record"},
                     "fields":{"status":{"pointer":"/status","equals":"posted"},"amount":{"pointer":"/amount_cents"}}
                 }}}

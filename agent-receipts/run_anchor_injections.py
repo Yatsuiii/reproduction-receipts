@@ -28,8 +28,8 @@ def main() -> int:
             recs, bundle, kw = cases.CASES[name](w)
             p = td / f"{name}.jsonl"
             p.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
-            a = verify(p, trusted=trusted, anchor_bundle=bundle, log_keys=[w["log"].pub_pem], **kw)
-            b = verify(p, trusted=trusted)
+            a = verify(p, trusted=trusted, anchor_bundle=bundle, log_keys=[w["log"].pub_pem], require_pq=False, **kw)
+            b = verify(p, trusted=trusted, require_pq=False)
             got = {"sdk_anchored": {"passes": a.ok, "codes": sorted(a.codes()), "findings": [str(f) for f in a.findings]},
                    "v0_no_anchor": {"passes": b.ok, "codes": sorted(b.codes())}}
             dep = {}

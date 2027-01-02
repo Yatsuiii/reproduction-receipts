@@ -234,7 +234,7 @@ def main():
 
         cfg = {
             "monthly_limit": 5000,
-            "trusted_issuers": {"retail-ops@bench.test": issuer_signer.public_hex},
+            "trusted_issuers": {"retail-ops@bench.test": issuer_signer.trust_key},
             "workflows": {
                 "tau_order_reconcile": {
                     "source": {"kind": "snapshot", "file": "tau-orders.json"},
@@ -295,7 +295,7 @@ def main():
                 rcpt = out["receipt"]
                 total_receipts += 1
                 receipt_verdicts[rcpt["status"]] += 1
-                if not signature_ok(rcpt, store.signer.public_hex):
+                if not signature_ok(rcpt, store.signer.trust_key):
                     all_sigs_valid = False
                 if rcpt["status"] != "match":
                     any_non_match = True
@@ -315,7 +315,7 @@ def main():
                 rcpt = out["receipt"]
                 total_receipts += 1
                 receipt_verdicts[rcpt["status"]] += 1
-                if not signature_ok(rcpt, store.signer.public_hex):
+                if not signature_ok(rcpt, store.signer.trust_key):
                     all_sigs_valid = False
                 if rcpt["status"] != "match":
                     any_non_match = True
@@ -359,7 +359,7 @@ def main():
             })
             rcpt = res["receipt"]
             assert rcpt["status"] == "denied" and "record_scope_violation" in rcpt["authorization"]["reasons"]
-            assert signature_ok(rcpt, store.signer.public_hex)
+            assert signature_ok(rcpt, store.signer.trust_key)
             # Also verify offline via CLI subprocess on the first case
             if target_tid == 74:
                 ev_path = home / "sample_denied.json"
@@ -375,7 +375,7 @@ def main():
                 "agent_touched_order": touched_oid,
                 "delegation_status": rcpt["status"],
                 "reasons": rcpt["authorization"]["reasons"],
-                "sig_valid": signature_ok(rcpt, store.signer.public_hex),
+                "sig_valid": signature_ok(rcpt, store.signer.trust_key),
             })
 
         report_obj = store.report(days=7, limit=500)

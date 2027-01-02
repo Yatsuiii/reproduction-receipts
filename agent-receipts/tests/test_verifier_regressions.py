@@ -49,7 +49,7 @@ class VerifierBugRegressions(unittest.TestCase):
         with Recorder(path, signer=self.signer, actor="pilot-agent") as rec:
             rec.call("fetch", fetch, {"query": "a\u2028b\u2029c\u0085d"}, replayable=True)
 
-        rep = verify(path, trusted=self.trusted)
+        rep = verify(path, trusted=self.trusted, require_pq=False)
         self.assertTrue(rep.ok, str(rep))
         self.assertEqual(rep.calls, 1)
         self.assertEqual(rep.codes(), {"ok"})
@@ -77,14 +77,14 @@ class VerifierBugRegressions(unittest.TestCase):
         for name, raw in cases.items():
             p = self.root / f"{name}.jsonl"
             p.write_text(raw, encoding="utf-8")
-            rep = verify(p, trusted=self.trusted)
+            rep = verify(p, trusted=self.trusted, require_pq=False)
             self.assertFalse(rep.ok, name)
             self.assertIn("malformed", rep.codes(), (name, rep.codes()))
 
         # Invalid UTF-8 bytes must also report malformed rather than crashing.
         bad_utf8 = self.root / "bad_utf8.jsonl"
         bad_utf8.write_bytes(b"\xff\xfe\x00invalid")
-        rep = verify(bad_utf8, trusted=self.trusted)
+        rep = verify(bad_utf8, trusted=self.trusted, require_pq=False)
         self.assertFalse(rep.ok)
         self.assertIn("malformed", rep.codes())
 
@@ -95,7 +95,7 @@ class VerifierBugRegressions(unittest.TestCase):
         rows = [json.loads(ln) for ln in p_src.read_text(encoding="utf-8").splitlines()]
         rows[1]["sources"] = [{"nested": "dict"}]
         p_src.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-        rep = verify(p_src, trusted=self.trusted, revoked=["src:1"])
+        rep = verify(p_src, trusted=self.trusted, revoked=["src:1"], require_pq=False)
         self.assertFalse(rep.ok)
         self.assertIn("malformed", rep.codes())
 
@@ -122,7 +122,7 @@ class VerifierBugRegressions(unittest.TestCase):
             "sig": ident_hex + "00" * 32,
         }
         p.write_text(json.dumps(open_rec) + "\n" + json.dumps(close_rec) + "\n", encoding="utf-8")
-        rep = verify(p, trusted={"evil": ident_hex})
+        rep = verify(p, trusted={"evil": ident_hex}, require_pq=False)
         self.assertFalse(rep.ok)
         self.assertIn("bad_signature", rep.codes())
 
@@ -135,7 +135,7 @@ class VerifierBugRegressions(unittest.TestCase):
 
         # Store config must reject small-order trusted_issuers at startup.
         home = self.root / "sh_weak"
-        selfhost.initialize(home, demo=True)
+        selfhost.initialize(home, demo=True, algorithm="Ed25519")
         cfg_path = home / "config.json"
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["trusted_issuers"] = {"bad-issuer": ident_hex}
@@ -161,7 +161,7 @@ class VerifierBugRegressions(unittest.TestCase):
         res = evaluate_delegation(
             actor="agent-1", workflow="refund", record_id="r-1", expected={},
             mandate=forged_mandate, chain=None, trusted_issuers={"bad-issuer": ident_hex},
-            revoked_ids=set(), now=now,
+            revoked_ids=set(), now=now, require_pq=False,
         )
         self.assertEqual(res["decision"], "denied")
         self.assertIn("bad_signature", res["reasons"])
@@ -178,7 +178,7 @@ class VerifierBugRegressions(unittest.TestCase):
         seal(c2, self.signer)
         rows.append(c2)
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-        rep = verify(p, trusted=self.trusted)
+        rep = verify(p, trusted=self.trusted, require_pq=False)
         self.assertFalse(rep.ok)
         self.assertIn("sequence", rep.codes())
 
@@ -189,7 +189,7 @@ class VerifierBugRegressions(unittest.TestCase):
         rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines()]
         rows[1]["sig"] = rows[1]["sig"][:64] + " " + rows[1]["sig"][64:]
         p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
-        rep = verify(p, trusted=self.trusted)
+        rep = verify(p, trusted=self.trusted, require_pq=False)
         self.assertFalse(rep.ok)
         self.assertIn("bad_signature", rep.codes())
 
@@ -205,7 +205,7 @@ class VerifierBugRegressions(unittest.TestCase):
         bundle = log.bundle(log.add(entry, integrated_time=int(close_rec["t"]) + 5))
 
         # Sanity: honest anchored receipt passes cleanly.
-        ok_rep = verify(p, trusted=self.trusted, anchor_bundle=bundle, log_keys=[log.pub_pem])
+        ok_rep = verify(p, trusted=self.trusted, anchor_bundle=bundle, log_keys=[log.pub_pem], require_pq=False)
         self.assertTrue(ok_rep.ok, str(ok_rep))
 
         # Mutate close record timestamp to NaN -> must report malformed + anchor_mismatch without crashing.
@@ -215,7 +215,7 @@ class VerifierBugRegressions(unittest.TestCase):
         self.assertIn('"t":NaN', lines[-1])
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        rep = verify(p, trusted=self.trusted, anchor_bundle=bundle, log_keys=[log.pub_pem])
+        rep = verify(p, trusted=self.trusted, anchor_bundle=bundle, log_keys=[log.pub_pem], require_pq=False)
         self.assertFalse(rep.ok)
         self.assertIn("malformed", rep.codes())
         self.assertIn("anchor_mismatch", rep.codes())

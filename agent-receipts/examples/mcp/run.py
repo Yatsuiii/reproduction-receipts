@@ -80,10 +80,10 @@ def main() -> int:
     receipt = out / "receipt.jsonl"
     signer = Signer.generate()             # a fresh key each run; only the public key is written out
     anchor = asyncio.run(agent(receipt, signer))
-    (out / "public_key.txt").write_text(f"{ACTOR}={signer.public_hex}\n")
+    (out / "public_key.txt").write_text(f"{ACTOR}={signer.trust_key}\n")
     (out / "anchor.txt").write_text(anchor + "\n")
 
-    trusted = {ACTOR: signer.public_hex}
+    trusted = {ACTOR: signer.trust_key}
     rep = verify(receipt, trusted=trusted, anchor=anchor)
     same = asyncio.run(replay_against(receipt, "1"))
     drift = asyncio.run(replay_against(receipt, "2"))

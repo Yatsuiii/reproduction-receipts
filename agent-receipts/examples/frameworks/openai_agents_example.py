@@ -49,7 +49,7 @@ def main() -> int:
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
     set_tracing_disabled(True)
-    signer = Signer.generate()
+    signer = Signer.generate_legacy_ed25519()
     rec = Recorder(out / "receipt.jsonl", signer=signer, actor=ACTOR, meta={"framework": "openai-agents"})
     tools = [receipted_function_tool(f, rec, **POLICY[n]) for n, f in FUNCS.items()]
     agent = Agent(name="support", instructions="Handle the refund request.", tools=tools, model=ScriptedModel())

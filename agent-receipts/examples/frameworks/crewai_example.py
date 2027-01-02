@@ -54,7 +54,7 @@ def main() -> int:
     out = Path(__file__).resolve().parent / "out" / "crewai" if default else Path(sys.argv[1])
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    signer = Signer.generate()
+    signer = Signer.generate_legacy_ed25519()
     rec = Recorder(out / "receipt.jsonl", signer=signer, actor=ACTOR, meta={"framework": "crewai"})
     tools = [wrap_tool(crew_tool(n)(f), rec, **POLICY[n]) for n, f in FUNCS.items()]
 

@@ -11,12 +11,33 @@ from typing import Any, Callable, Iterable
 
 from . import ed25519
 from .canon import body, canonical, record_hash, sha256_json
+from .pqc import (
+    LEGACY_ALGORITHM,
+    PQ_ALGORITHMS,
+    PQ_ALGORITHM,
+    PQ_FORMAT,
+    PQ_FORMATS,
+    PQSigner,
+    SignerBase,
+    b64url_encode,
+    load_pq_key,
+    pq_context,
+    resolve_purpose,
+)
 
 FORMAT = "agent-receipts/0"
 
 
-class Signer:
-    """An Ed25519 key. The private seed never goes into a receipt; only `public_hex` does."""
+class Signer(SignerBase):
+    """Signing key wrapper.
+
+    `Signer.generate()` defaults to native ML-DSA-65 (FIPS 204) and returns a `PQSigner`
+    with no fallback to classical cryptography. Use `Signer.generate_legacy_ed25519()`
+    only for explicit historical v0 compatibility or tests. `Signer(seed)` /
+    `Signer.from_seed(seed)` construct an explicit legacy Ed25519 signer for v0 fixtures.
+    """
+
+    algorithm = LEGACY_ALGORITHM
 
     def __init__(self, seed: bytes):
         if len(seed) != 32:
@@ -24,9 +45,21 @@ class Signer:
         self._seed = bytes(seed)
         self.public = ed25519.public_key(self._seed)
         self.public_hex = self.public.hex()
+        self.key_id = ""
+        self.trust_key = self.public_hex
 
     @classmethod
-    def generate(cls) -> "Signer":
+    def generate(cls, algorithm: str = PQ_ALGORITHM) -> SignerBase:
+        """Generate a new signing key. Defaults to ML-DSA-65; raises PQUnavailable if absent."""
+        if algorithm in PQ_ALGORITHMS:
+            return PQSigner.generate(algorithm=algorithm)
+        if algorithm == LEGACY_ALGORITHM:
+            return cls.generate_legacy_ed25519()
+        raise ValueError(f"unsupported signing algorithm: {algorithm!r}")
+
+    @classmethod
+    def generate_legacy_ed25519(cls) -> "Signer":
+        """Explicitly generate a legacy Ed25519 key for historical v0 compatibility."""
         return cls(secrets.token_bytes(32))
 
     @classmethod
@@ -34,19 +67,49 @@ class Signer:
         return cls(seed)
 
     @classmethod
-    def from_file(cls, path) -> "Signer":
-        """Read a 64-hex-char seed from a file (create one with `python -m agent_receipts keygen`)."""
-        return cls(bytes.fromhex(Path(path).read_text(encoding="ascii").strip()))
+    def from_file(cls, path) -> SignerBase:
+        """Load a version-tagged PQ seed (ML-DSA-65/87) or an explicit legacy 64-hex Ed25519 seed."""
+        text = Path(path).read_text(encoding="ascii").strip()
+        if ":" in text:
+            return load_pq_key(text)
+        if len(text) != 64 or not all(c in "0123456789abcdefABCDEF" for c in text):
+            raise ValueError("invalid legacy Ed25519 seed")
+        return cls(bytes.fromhex(text))
 
-    def sign(self, msg: bytes) -> bytes:
+    def key_file_text(self) -> str:
+        return self._seed.hex()
+
+    def sign(self, msg: bytes, *, context: bytes | None = None) -> bytes:
+        if context is not None:
+            raise ValueError("legacy Ed25519 v0 signer does not accept FIPS 204 context bytes")
         return ed25519.sign(self._seed, msg)
 
     def __repr__(self):
-        return f"Signer(public={self.public_hex[:16]}...)"
+        return f"Signer(Ed25519, public={self.public_hex[:16]}...)"
 
 
-def seal(record: dict, signer: Signer) -> dict:
-    """Set `key` and `sig` on a record in place, and return it."""
+def seal(record: dict, signer: SignerBase) -> dict:
+    """Sign a record in place and return it.
+
+    For PQ formats, binds `algorithm`, compact `key_id`, `purpose` (in both body and FIPS 204
+    `context`), and canonical unpadded base64url `sig`, and strips any embedded `key`.
+    For legacy v0 formats, preserves the original `key` + hex `sig` contract.
+    """
+    fmt = record.get("format")
+    if signer.algorithm in PQ_ALGORITHMS:
+        if fmt not in PQ_FORMATS:
+            raise ValueError("ML-DSA requires a versioned PQ format")
+        purpose = resolve_purpose(record)
+        record.pop("sig", None)
+        record.pop("key", None)
+        record["algorithm"] = signer.algorithm
+        record["key_id"] = signer.key_id
+        record["purpose"] = purpose
+        sig_bytes = signer.sign(body(record), context=pq_context(purpose))
+        record["sig"] = b64url_encode(sig_bytes)
+        return record
+    if signer.algorithm != LEGACY_ALGORITHM or fmt in PQ_FORMATS or "algorithm" in record or "key_id" in record or "purpose" in record:
+        raise ValueError("signature algorithm/format mismatch")
     record.pop("sig", None)
     record["key"] = signer.public_hex
     record["sig"] = signer.sign(body(record)).hex()
@@ -69,10 +132,11 @@ class Recorder:
     anchor = rec.close()        # publish this somewhere the key holder cannot rewrite
     """
 
-    def __init__(self, path, *, signer: Signer, actor: str, clock: Callable[[], float] = time.time,
+    def __init__(self, path, *, signer: SignerBase, actor: str, clock: Callable[[], float] = time.time,
                  meta: dict | None = None, encode: Callable[[Any], Any] = to_json, fsync: bool = False):
         self.path = Path(path)
         self.signer, self.actor, self.clock, self.encode, self.fsync = signer, actor, clock, encode, fsync
+        self.format = PQ_FORMAT if signer.algorithm in PQ_ALGORITHMS else FORMAT
         self.session = secrets.token_hex(16)
         self._seq = 0
         self._calls = 0
@@ -86,7 +150,7 @@ class Recorder:
 
     # -- writing --
     def _write(self, rec: dict) -> dict:
-        rec.update({"format": FORMAT, "session": self.session, "seq": self._seq, "prev": self._prev})
+        rec.update({"format": self.format, "session": self.session, "seq": self._seq, "prev": self._prev})
         seal(rec, self.signer)
         self._fh.write(canonical(rec).decode("utf-8") + "\n")
         self._fh.flush()

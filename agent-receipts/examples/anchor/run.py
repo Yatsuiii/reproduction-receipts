@@ -30,7 +30,7 @@ def main() -> int:
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir()
     t0 = time.perf_counter()
-    signer = Signer.generate()
+    signer = Signer.generate_legacy_ed25519()
     receipt = out / "receipt.jsonl"
     rec = Recorder(receipt, signer=signer, actor=ACTOR, meta={"demo": "anchor"})
     rec.call("lookup_order", lambda order_id: {"id": order_id, "total": 49.0}, {"order_id": "A-100"})
@@ -51,7 +51,7 @@ def main() -> int:
     (out / "log.pub").write_bytes(log_pem)
     (out / "public_key.txt").write_text(f"{ACTOR}={signer.public_hex}\n")
     trusted = {ACTOR: signer.public_hex}
-    good = verify(receipt, trusted=trusted, anchor_bundle=bundle, log_keys=[log_pem], require_anchor=True)
+    good = verify(receipt, trusted=trusted, anchor_bundle=bundle, log_keys=[log_pem], require_anchor=True, require_pq=False)
 
     rs = [json.loads(x) for x in receipt.read_text().splitlines()]
     rw = copy.deepcopy(rs)
@@ -62,8 +62,8 @@ def main() -> int:
         seal(r, signer)
     rewrite = out / "rewritten.jsonl"
     rewrite.write_text("".join(json.dumps(r) + "\n" for r in rw))
-    no_anchor = verify(rewrite, trusted=trusted)
-    anchored = verify(rewrite, trusted=trusted, anchor_bundle=bundle, log_keys=[log_pem], require_anchor=True)
+    no_anchor = verify(rewrite, trusted=trusted, require_pq=False)
+    anchored = verify(rewrite, trusted=trusted, anchor_bundle=bundle, log_keys=[log_pem], require_anchor=True, require_pq=False)
 
     summary = {"format": "agent-receipts-anchor-example/1", "log": rekor.DEFAULT_LOG if live else "local stand-in",
                "logIndex": bundle["entry"]["logIndex"], "uuid": bundle["uuid"],

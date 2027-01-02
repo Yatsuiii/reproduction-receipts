@@ -27,7 +27,7 @@ def main() -> int:
     out = Path(__file__).resolve().parent / "out" / "langgraph" if default else Path(sys.argv[1])
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    signer = Signer.generate()
+    signer = Signer.generate_legacy_ed25519()
 
     def build(rec, handle):
         tools = wrap_tools([lc_tool(f) for f in FUNCS.values()], rec, POLICY)
@@ -56,7 +56,7 @@ def main() -> int:
     except ValueError as e:
         default_outcome = f"graph raised {type(e).__name__}: {e}"
     rec0._fh.close()                      # the process would normally just die here; the receipt is left unclosed
-    rep0 = verify(out / "default_handler" / "receipt.jsonl", trusted={ACTOR: signer.public_hex})
+    rep0 = verify(out / "default_handler" / "receipt.jsonl", trusted={ACTOR: signer.public_hex}, require_pq=False)
     default_run = {"outcome": default_outcome, "verify_codes": sorted(rep0.codes()),
                    "statuses": [r["status"] for r in map(json.loads, (out / "default_handler" / "receipt.jsonl")
                                                          .read_text().splitlines()) if r["type"] == "call"]}

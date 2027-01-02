@@ -1,22 +1,24 @@
-"""Checking side: verify a receipt, compute stale calls, replay deterministic calls. Needs only the receipt and the public key."""
+"""Checking side: verify a receipt, compute stale calls, replay deterministic calls. Needs only the receipt and pinned trust."""
 from __future__ import annotations
 
 import inspect
 import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
 
-from . import ed25519
-from .canon import body, canonical, record_hash, sha256_json
-
-_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
-_HEX128 = re.compile(r"^[0-9a-fA-F]{128}$")
-
-
-def _reject_json_constant(token: str):
-    raise ValueError(f"non-standard JSON constant: {token}")
+from .canon import canonical, record_hash, sha256_json
+from .pqc import (
+    PQ_FORMAT,
+    PQUnavailable,
+    _reject_json_constant,
+    _unique_pairs,
+    is_valid_key_id,
+    key_matches,
+    resolve_trust,
+    signature_valid,
+    verify_checkpoint_doc,
+)
 
 
 def _split_jsonl_lines(text: str) -> list[str]:
@@ -26,14 +28,23 @@ def _split_jsonl_lines(text: str) -> list[str]:
         lines.pop()
     return [ln[:-1] if ln.endswith("\r") else ln for ln in lines]
 
+
 FORMAT = "agent-receipts/0"
-FAILURES = ("malformed", "bad_signature", "untrusted_key", "chain_broken", "sequence", "session_mismatch", "unclosed",
-            "count_mismatch", "clock_backwards", "digest_mismatch", "anchor_mismatch", "anchor_missing", "anchor_malformed",
-            "anchor_untrusted_log", "anchor_set_invalid", "anchor_inclusion_invalid", "anchor_checkpoint_invalid",
-            "anchor_key_mismatch", "anchor_bad_signature", "anchor_late")
+FAILURES = (
+    "malformed", "bad_signature", "untrusted_key", "key_revoked", "chain_broken", "sequence",
+    "session_mismatch", "unclosed", "count_mismatch", "clock_backwards", "digest_mismatch",
+    "anchor_mismatch", "anchor_missing", "anchor_malformed", "anchor_untrusted_log",
+    "anchor_set_invalid", "anchor_inclusion_invalid", "anchor_checkpoint_invalid",
+    "anchor_key_mismatch", "anchor_bad_signature", "anchor_late", "unsupported_crypto",
+    "legacy_disallowed",
+)
 WARNINGS = ("stale",)
 
-_COMMON = {"type": str, "format": str, "session": str, "seq": int, "t": (int, float), "key": str, "sig": str}
+_COMMON_LEGACY = {"type": str, "format": str, "session": str, "seq": int, "t": (int, float), "key": str, "sig": str}
+_COMMON_PQ = {
+    "type": str, "format": str, "session": str, "seq": int, "t": (int, float),
+    "algorithm": str, "key_id": str, "purpose": str, "sig": str,
+}
 _BY_TYPE = {
     "open": {"actor": str, "meta": dict},
     "call": {"tool": str, "args_sha256": str, "status": str, "t_start": (int, float), "sources": list,
@@ -63,6 +74,9 @@ class Report:
     session: str | None = None
     calls: int = 0
     close_hash: str | None = None
+    format: str | None = None
+    legacy: bool = False
+    post_quantum: bool = False
 
     @property
     def ok(self) -> bool:
@@ -75,13 +89,17 @@ class Report:
         self.findings.append(Finding(code, line, seq, detail))
 
     def to_dict(self) -> dict:
-        return {"path": self.path, "ok": self.ok, "codes": sorted(self.codes()), "actor": self.actor,
-                "session": self.session, "calls": self.calls, "close_hash": self.close_hash, "stale": self.stale,
-                "findings": [f.__dict__ for f in self.findings]}
+        return {
+            "path": self.path, "ok": self.ok, "codes": sorted(self.codes()),
+            "actor": self.actor, "session": self.session, "calls": self.calls,
+            "close_hash": self.close_hash, "format": self.format,
+            "legacy": self.legacy, "post_quantum": self.post_quantum,
+            "stale": self.stale, "findings": [f.__dict__ for f in self.findings],
+        }
 
     def __str__(self):
         head = "VALID" if self.ok else "INVALID"
-        lines = [f"{head}: {self.path}  actor={self.actor} session={self.session} calls={self.calls}"]
+        lines = [f"{head}: {self.path}  actor={self.actor} session={self.session} calls={self.calls} format={self.format}"]
         lines += [f"  {f}" for f in self.findings]
         if self.close_hash:
             lines.append(f"  close hash (anchor): {self.close_hash}")
@@ -100,7 +118,7 @@ def _read(path: Path, report: Report) -> list:
         if not raw.strip(" \t\r"):
             continue
         try:
-            rec = json.loads(raw, parse_constant=_reject_json_constant)
+            rec = json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
         except (json.JSONDecodeError, ValueError) as e:
             report.add("malformed", i, None, f"not JSON: {getattr(e, 'msg', str(e))}")
             out.append((i, None))
@@ -116,9 +134,18 @@ def _read(path: Path, report: Report) -> list:
             report.add("malformed", i, seq, f"non-canonical JSON value: {e}")
             out.append((i, None))
             continue
-        need = dict(_COMMON, **_BY_TYPE.get(rec.get("type"), {}))
+        rec_kind = rec.get("type")
+        if not isinstance(rec_kind, str):
+            rec_kind = None
+        fmt = rec.get("format")
+        common = _COMMON_PQ if fmt == PQ_FORMAT else _COMMON_LEGACY
+        need = dict(common, **_BY_TYPE.get(rec_kind, {}))
         bad = [k for k, t in need.items() if not isinstance(rec.get(k), t) or (isinstance(rec.get(k), bool) and t is not bool)]
-        if rec.get("type") not in _BY_TYPE:
+        if fmt == PQ_FORMAT and "key" in rec:
+            bad.append("key")
+        if fmt == PQ_FORMAT and not is_valid_key_id(rec.get("key_id")):
+            bad.append("key_id")
+        if rec_kind not in _BY_TYPE:
             bad.append("type")
         if "prev" not in rec or not (rec["prev"] is None or isinstance(rec["prev"], str)):
             bad.append("prev")
@@ -136,26 +163,42 @@ def _read(path: Path, report: Report) -> list:
     return out
 
 
-def _sig_ok(rec: dict) -> bool:
-    key, sig = rec["key"], rec["sig"]
-    if not _HEX64.fullmatch(key) or not _HEX128.fullmatch(sig):
-        return False
-    try:
-        return ed25519.verify(bytes.fromhex(key), body(rec), bytes.fromhex(sig))
-    except ValueError:
-        return False
+def _sig_ok(rec: dict, pinned_key: str) -> bool:
+    return signature_valid(rec, pinned_key)
 
 
-def verify(path, *, trusted: dict | None = None, anchor: str | None = None, revoked: Iterable[str] = (),
-           check_signatures: bool = True, anchor_bundle: dict | None = None, log_keys: Iterable[bytes] = (),
-           require_anchor: bool = False, max_delay: float = 3600) -> Report:
-    """Verify a receipt file. `trusted` maps actor -> public key hex; without it, signatures are checked against each
-    record's own key but nothing binds that key to anyone (reported as untrusted_key).
+def verify(
+    path,
+    *,
+    trusted: dict | None = None,
+    anchor: str | None = None,
+    revoked: Iterable[str] = (),
+    check_signatures: bool = True,
+    anchor_bundle: dict | None = None,
+    log_keys: Iterable[bytes] = (),
+    checkpoint: dict | None = None,
+    witness_trust=None,
+    require_anchor: bool = False,
+    max_delay: float = 3600,
+    require_pq: bool = True,
+) -> Report:
+    """Verify a receipt file strictly against externally pinned trust keys or a keyring.
 
-    anchor: a close hash handed over out of band. anchor_bundle + log_keys: a transparency-log anchor (ANCHOR.md), checked
-    offline against the pinned log public keys (PEM bytes).
+    `trusted` maps actor -> tagged trust key string (or legacy 64-hex Ed25519 key), OR is an
+    `agent-receipts/keyring-v1` multi-key trust store dict supporting `active`, `verify_only`,
+    and `revoked` key statuses. Verification never trusts keys embedded inside a record.
 
-    check_signatures=False turns this into the unsigned-hash-chain baseline (used in baselines/, not for real checks)."""
+    Defaults to `require_pq=True`. Pass `require_pq=False` explicitly to verify historical
+    legacy `agent-receipts/0` (Ed25519) receipts; the returned Report sets
+    `legacy=True, post_quantum=False`.
+
+    For PQ receipts, `require_anchor=True` requires either an out-of-band `anchor` close hash
+    or an independent PQ-signed `checkpoint` verified against `witness_trust`. Classical
+    Rekor v1 `anchor_bundle` values are rejected for PQ receipts.
+
+    `check_signatures=False` turns this into the unsigned-hash-chain baseline (legacy v0
+    only; rejected for PQ receipts).
+    """
     path = Path(path)
     report = Report(str(path))
     rows = _read(path, report)
@@ -169,15 +212,26 @@ def verify(path, *, trusted: dict | None = None, anchor: str | None = None, revo
         report.add("sequence", first_ln, first["seq"], "first record is not open")
     report.session = first["session"]
     report.actor = first.get("actor")
-    open_key = first["key"]
+    report.format = first["format"]
+    is_pq = report.format == PQ_FORMAT
+    report.post_quantum = is_pq
+    report.legacy = report.format == FORMAT
 
+    open_key_ref = first.get("key_id") if is_pq else first.get("key")
+    if require_pq and not is_pq:
+        report.add("legacy_disallowed", first_ln, first["seq"], "ML-DSA receipt required (pass require_pq=False for legacy v0)")
+    if is_pq and not check_signatures:
+        report.add("unsupported_crypto", first_ln, first["seq"], "signature checking cannot be disabled for PQ receipts")
+
+    want, key_status = resolve_trust(trusted, actor=report.actor, record=first)
     if check_signatures:
-        want = (trusted or {}).get(report.actor)
         if want is None:
-            report.add("untrusted_key", first_ln, first["seq"], f"actor {report.actor!r} is not in the trust list")
-        elif want.lower() != open_key.lower():
-            report.add("untrusted_key", first_ln, first["seq"], f"receipt is signed by {open_key[:16]}..., "
-                                                                 f"trust list gives {want[:16]}... for {report.actor!r}")
+            report.add("untrusted_key", first_ln, first["seq"], f"actor {report.actor!r} key is not in the trust list")
+        else:
+            if key_status == "revoked":
+                report.add("key_revoked", first_ln, first["seq"], "signing key is revoked in the trust store")
+            if not key_matches(first, want):
+                report.add("untrusted_key", first_ln, first["seq"], "pinned key, key_id, purpose, or algorithm does not match")
 
     prev_rec, prev_ln, prev_t = None, None, None
     for idx, (ln, r) in enumerate(rows):
@@ -185,12 +239,18 @@ def verify(path, *, trusted: dict | None = None, anchor: str | None = None, revo
             prev_rec = None
             continue
         seq = r["seq"]
-        if r.get("format") != FORMAT:
-            report.add("malformed", ln, seq, f"format {r.get('format')!r}, expected {FORMAT}")
+        if r.get("format") not in (FORMAT, PQ_FORMAT) or r.get("format") != report.format:
+            report.add("malformed", ln, seq, "unknown or mixed receipt format")
         if check_signatures:
-            if not _sig_ok(r):
-                report.add("bad_signature", ln, seq, "signature does not verify")
-            if r["key"].lower() != open_key.lower():
+            if want is not None:
+                try:
+                    if not _sig_ok(r, want):
+                        report.add("bad_signature", ln, seq, "signature, purpose, or algorithm does not verify")
+                except PQUnavailable as exc:
+                    report.add("unsupported_crypto", ln, seq, str(exc))
+            cur_ref = r.get("key_id") if is_pq else (r.get("key") or "").lower()
+            expected_ref = open_key_ref if is_pq else (open_key_ref or "").lower()
+            if cur_ref != expected_ref:
                 report.add("untrusted_key", ln, seq, "signed by a different key from the open record")
         if r["session"] != report.session:
             report.add("session_mismatch", ln, seq, f"session {r['session'][:12]}... is not this receipt's")
@@ -215,7 +275,7 @@ def verify(path, *, trusted: dict | None = None, anchor: str | None = None, revo
                 report.add("clock_backwards", ln, seq, "t_start is after t")
             if r.get("args") is not None and sha256_json(r["args"]) != r["args_sha256"]:
                 report.add("digest_mismatch", ln, seq, "inline args do not hash to args_sha256")
-            if r.get("result") is not None and sha256_json(r["result"]) != r.get("result_sha256"):
+            if r.get("result") is not None and sha256_json(r["result"]) != r["result_sha256"]:
                 report.add("digest_mismatch", ln, seq, "inline result does not hash to result_sha256")
         prev_rec, prev_ln, prev_t = r, ln, r["t"]
 
@@ -230,11 +290,32 @@ def verify(path, *, trusted: dict | None = None, anchor: str | None = None, revo
         report.add("anchor_mismatch", last_ln, last["seq"],
                    f"close hash {str(report.close_hash)[:16]}... is not the published anchor {anchor[:16]}...")
 
-    if anchor_bundle is not None or require_anchor:
+    # Independent PQ signed checkpoint verification
+    if checkpoint is not None:
+        cp_issues = verify_checkpoint_doc(
+            checkpoint,
+            trusted_witnesses=witness_trust,
+            session_id=report.session,
+            close_hash=report.close_hash,
+            record_count=len(rows),
+            self_key_id=open_key_ref if is_pq else None,
+        )
+        for code, detail in cp_issues:
+            report.add(code, last_ln, last["seq"], detail)
+
+    if anchor_bundle is not None:
         from .rekor import verify_anchor
         for code, detail in verify_anchor(path, anchor_bundle, log_keys=list(log_keys), max_delay=max_delay,
                                           require=require_anchor):
             report.add(code, last_ln, last["seq"], detail)
+    elif require_anchor:
+        if is_pq:
+            if checkpoint is None and anchor is None:
+                report.add("anchor_missing", last_ln, last["seq"], "PQ receipt requires an independent checkpoint or anchor")
+        else:
+            from .rekor import verify_anchor
+            for code, detail in verify_anchor(path, None, log_keys=list(log_keys), max_delay=max_delay, require=True):
+                report.add(code, last_ln, last["seq"], detail)
 
     report.stale = stale_calls([r for _, r in recs], revoked)
     for ln, r in recs:
@@ -276,7 +357,7 @@ def _replay_plan(path, tools):
     for line in _split_jsonl_lines(Path(path).read_text(encoding="utf-8")):
         if not line.strip(" \t\r"):
             continue
-        r = json.loads(line, parse_constant=_reject_json_constant)
+        r = json.loads(line, parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
         if r.get("type") != "call":
             continue
         seq = r["seq"]

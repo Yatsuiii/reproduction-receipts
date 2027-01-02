@@ -1,9 +1,10 @@
-"""Anchor a receipt in Sigstore's Rekor transparency log, and verify the anchor offline. See ANCHOR.md.
+"""Anchor a LEGACY Ed25519 receipt (agent-receipts/0) in Sigstore's Rekor v1 transparency log.
 
-    bundle = upload("run.jsonl", signer)                      # needs network to the log; writes run.jsonl.anchor.json
-    verify("run.jsonl", trusted=..., anchor_bundle=bundle, log_keys=[REKOR_PEM])   # no network
+Rekor v1 uses Ed25519ph and ECDSA P-256 log signatures: it is CLASSICAL ONLY (NOT post-quantum).
+For PQ receipts (`agent-receipts/1`), use an independent PQ-signed checkpoint
+(`agent-receipts/checkpoint-v1`) verified via `--checkpoint` and `--witness-trust`.
 
-Only the upload talks to the network (stdlib urllib). Verification uses the pinned log key and pure-Python ECDSA P-256.
+See ANCHOR.md for the frozen legacy v1 specification.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from .canon import body as record_body
 DEFAULT_LOG = "https://rekor.sigstore.dev"
 BUNDLE_FORMAT = "agent-receipts-anchor/rekor-v1"
 _ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+_NOTE_SIG_PREFIX = "\u2014 "  # C2SP signed-note signature line prefix
 
 
 def ed25519_pem(pub: bytes) -> bytes:
@@ -33,7 +35,9 @@ def ed25519_from_pem(pem: bytes) -> bytes:
 
 
 def proposed_entry(close_record: dict, signer) -> dict:
-    """The hashedrekord entry for a close record, signed with Ed25519ph by the receipt's own key."""
+    """The hashedrekord entry for a legacy v0 close record, signed with Ed25519ph."""
+    if close_record.get("format") != "agent-receipts/0" or signer.algorithm != "Ed25519":
+        raise ValueError("Rekor v1 supports legacy Ed25519 only; use an independent PQ checkpoint for PQ receipts")
     artifact = record_body(close_record)
     sig = ed25519.sign_ph(signer._seed, artifact)
     return {"apiVersion": "0.0.1", "kind": "hashedrekord",
@@ -46,10 +50,23 @@ def _reject_json_constant(token: str):
     raise ValueError(f"non-standard JSON constant: {token}")
 
 
+def _unique_pairs(pairs):
+    result = {}
+    for k, v in pairs:
+        if k in result:
+            raise ValueError("duplicate JSON member: " + k)
+        result[k] = v
+    return result
+
+
 def _close(path) -> dict:
     raw_lines = Path(path).read_text(encoding="utf-8").split("\n")
     lines = [
-        json.loads(ln[:-1] if ln.endswith("\r") else ln, parse_constant=_reject_json_constant)
+        json.loads(
+            ln[:-1] if ln.endswith("\r") else ln,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_unique_pairs,
+        )
         for ln in raw_lines
         if ln.strip(" \t\r")
     ]
@@ -63,7 +80,7 @@ def bundle_path(path) -> Path:
 
 
 def upload(path, signer, *, log_url: str = DEFAULT_LOG, timeout: float = 30.0) -> dict:
-    """POST the anchor entry to the log and save the bundle next to the receipt. The entry is public and permanent."""
+    """POST the legacy anchor entry to Rekor v1 and save the bundle next to the receipt."""
     entry = proposed_entry(_close(path), signer)
     req = urllib.request.Request(log_url.rstrip("/") + "/api/v1/log/entries", data=json.dumps(entry).encode(),
                                  headers={"Content-Type": "application/json", "Accept": "application/json"},
@@ -108,7 +125,7 @@ def inclusion_root(index: int, size: int, leaf: bytes, hashes: list) -> bytes | 
 
 
 def parse_checkpoint(text: str):
-    """Signed note: 'origin\\nsize\\nb64root\\n[other lines]\\n\\n— name b64sig\\n...'. Returns (note, size, root, sigs)."""
+    """Signed note: 'origin\\nsize\\nb64root\\n[other lines]\\n\\n<sig-line>\\n...'. Returns (note, size, root, sigs)."""
     if "\n\n" not in text:
         raise ValueError("checkpoint has no signature block")
     note, sigblock = text.split("\n\n", 1)
@@ -117,7 +134,7 @@ def parse_checkpoint(text: str):
     size, root = int(lines[1]), base64.b64decode(lines[2])
     sigs = []
     for ln in sigblock.strip("\n").split("\n"):
-        if not ln.startswith("— "):
+        if not ln.startswith(_NOTE_SIG_PREFIX):
             raise ValueError("bad signature line")
         _, name, b64 = ln.split(" ", 2)
         sigs.append((name, base64.b64decode(b64)))
@@ -170,14 +187,29 @@ def verify_entry(entry: dict, log_keys) -> list:
 
 
 def verify_anchor(path, bundle: dict | None, *, log_keys, max_delay: float = 3600, require: bool = False) -> list:
-    """All anchor checks for one receipt. Returns [(code, detail)]; empty means the anchor holds."""
+    """All classical Rekor v1 anchor checks for one legacy v0 receipt.
+
+    Explicitly rejects non-`agent-receipts/0` receipts so classical Rekor v1 anchors
+    are never accepted for post-quantum `agent-receipts/1` receipts.
+    """
     if bundle is None:
         return [("anchor_missing", "no anchor bundle")] if require else []
+    try:
+        close = _close(path)
+    except (ValueError, UnicodeDecodeError, TypeError) as e:
+        return [("anchor_mismatch", str(e))]
+    if close.get("format") != "agent-receipts/0":
+        return [("anchor_mismatch", "Rekor v1 classical anchor is not supported for PQ receipts; use a PQ checkpoint")]
+
     try:
         if bundle.get("format") != BUNDLE_FORMAT:
             raise ValueError(f"bundle format {bundle.get('format')!r}")
         entry = bundle["entry"]
-        body = json.loads(base64.b64decode(entry["body"]), parse_constant=_reject_json_constant)
+        body = json.loads(
+            base64.b64decode(entry["body"]),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_unique_pairs,
+        )
         if body.get("kind") != "hashedrekord" or body["spec"]["data"]["hash"]["algorithm"] != "sha512":
             raise ValueError("entry is not a sha512 hashedrekord")
         logged_hash = body["spec"]["data"]["hash"]["value"]
@@ -188,9 +220,8 @@ def verify_anchor(path, bundle: dict | None, *, log_keys, max_delay: float = 360
 
     out = verify_entry(entry, log_keys)
     try:
-        close = _close(path)
         artifact = record_body(close)
-    except (ValueError, UnicodeDecodeError, TypeError) as e:
+    except (ValueError, TypeError) as e:
         return out + [("anchor_mismatch", str(e))]
     close_key = close.get("key")
     if not isinstance(close_key, str) or entry_key.hex() != close_key.lower():

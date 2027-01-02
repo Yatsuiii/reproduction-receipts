@@ -72,7 +72,7 @@ class Cli(unittest.TestCase):
         from fakelog import FakeRekor
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            s = Signer.generate()
+            s = Signer.generate_legacy_ed25519()
             rec = Recorder(td / "run.jsonl", signer=s, actor="me")
             rec.call("x", lambda: {"ok": 1}, {})
             rec.close()
@@ -84,12 +84,19 @@ class Cli(unittest.TestCase):
             (td / "public_key.txt").write_text(f"me={s.public_hex}\n")
             run = lambda *a: subprocess.run([sys.executable, "-m", "agent_receipts", *a], cwd=ROOT, capture_output=True,
                                             text=True)
-            ok = run("verify", str(td / "run.jsonl"), "--log-key", str(td / "log.pub"), "--require-anchor")
+            ok = run("verify", str(td / "run.jsonl"), "--allow-legacy-ed25519", "--trust-file", str(td / "public_key.txt"),
+                     "--anchor-bundle", str(td / "run.jsonl.anchor.json"), "--log-key", str(td / "log.pub"), "--require-anchor")
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
-            self.assertEqual(run("verify", str(td / "run.jsonl")).returncode, 2)          # bundle present, no log key
+            self.assertEqual(
+                run("verify", str(td / "run.jsonl"), "--allow-legacy-ed25519",
+                    "--trust-file", str(td / "public_key.txt"),
+                    "--anchor-bundle", str(td / "run.jsonl.anchor.json")).returncode,
+                2,
+            )  # bundle given, no log key
             _, other = p256.generate()
             (td / "other.pub").write_bytes(other)
-            bad = run("verify", str(td / "run.jsonl"), "--log-key", str(td / "other.pub"))
+            bad = run("verify", str(td / "run.jsonl"), "--allow-legacy-ed25519", "--trust-file", str(td / "public_key.txt"),
+                      "--anchor-bundle", str(td / "run.jsonl.anchor.json"), "--log-key", str(td / "other.pub"))
             self.assertEqual(bad.returncode, 1)
             self.assertIn("anchor_untrusted_log", bad.stdout)
 

@@ -71,7 +71,7 @@ class CallCheck(unittest.TestCase):
         (self.td / "k").write_text("07" * 32)
         rp = self.td / "r.jsonl"
         run(self.calls, "--tz", "Australia/Brisbane", "--bookings", self.cal, "--sign", self.td / "k", "--receipt", rp)
-        self.assertTrue(verify(rp, trusted={"call-check": Signer.from_file(self.td / "k").public_hex}).ok)
+        self.assertTrue(verify(rp, trusted={"call-check": Signer.from_file(self.td / "k").public_hex}, require_pq=False).ok)
         self.assertNotIn("400000", rp.read_text())
 
     def test_google_calendar_json(self):

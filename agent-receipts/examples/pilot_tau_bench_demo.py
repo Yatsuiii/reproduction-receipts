@@ -160,7 +160,7 @@ def run_demo(tau_dir: Path) -> int:
         snapshot: dict[str, dict] = {}
         cfg = {
             "monthly_limit": 10000,
-            "trusted_issuers": {"ops-approver@retail.example": issuer_signer.public_hex},
+            "trusted_issuers": {"ops-approver@retail.example": issuer_signer.trust_key},
             "workflows": {
                 "order_reconcile": {
                     "source": {"kind": "snapshot", "file": "orders-snapshot.json"},

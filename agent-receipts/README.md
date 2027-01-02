@@ -3,20 +3,22 @@
 A receipt for what an AI agent's tool calls actually did, that someone who was not there can check.
 
 Wrap each tool call. Every call becomes one record: the tool, the exact arguments, the result or the error, when it ran, where
-its inputs came from, and which earlier calls it used. Each record is signed with the agent's Ed25519 key and names the hash
+its inputs came from, and which earlier calls it used. Each record is signed with the agent's key and names the hash
 of the record before it. A third party with the receipt file and the public key can then check, offline, that nothing was
 edited, removed, reordered or added, that the receipt was not cut short, and that it was signed by the key the deployer
 vouched for. Calls declared safe to re-run can be replayed against the tools to see whether they still give the same answer.
 
-v0.1. Stdlib only (Ed25519 is implemented in pure Python, and `cryptography` is used instead when it is installed). Python 3.10+.
+New keys and receipts use native ML-DSA-65 (FIPS 204) by default (with opt-in ML-DSA-87 for root authority keys), compact `key_id` references (no embedded public keys), unpadded canonical base64url signatures, FIPS 204 `context` purpose binding, and SHA-256 chaining over the full signed record. Historical Ed25519 receipts (`agent-receipts/0`) still verify with explicit `--allow-legacy-ed25519` / `require_pq=False`, including without optional dependencies. See [PQC migration](PQC.md). Python 3.10+.
 No server, no service, nothing leaves the machine.
+
+Note: the separate Pyodide browser demo (`agentreceipts-efd77ec`) and `amplify-receipts-workbench` are unmigrated classical components and are not post-quantum. `FORMAT.md` and `ANCHOR.md` remain frozen for v0 compatibility.
 
 ## Quickstart (5 minutes)
 
-Every command here was run as written, in a fresh virtualenv.
+The new ML-DSA quickstart requires the native cryptography backend.
 
 ```sh
-pip install "git+https://github.com/Yatsuiii/reproduction-receipts#subdirectory=agent-receipts"
+pip install "agent-receipts[pq] @ git+https://github.com/Yatsuiii/reproduction-receipts#subdirectory=agent-receipts"
 receipt keygen agent.key                 # private seed, written 0600; prints the public key
 ```
 
@@ -43,26 +45,16 @@ print("anchor:", rec.close())
 Check it the way a third party would, then tamper with it:
 
 ```sh
-echo "me@example.test=$(receipt pubkey agent.key)" > public_key.txt
-receipt verify run.jsonl                  # VALID, exit 0
+echo "me@example.test=$(receipt pubkey agent.key)" > trusted-keys.txt
+receipt verify run.jsonl --trust-file trusted-keys.txt   # VALID, exit 0 (ML-DSA required by default)
 sed -i 's/30 days/365 days/' run.jsonl
-receipt verify run.jsonl                  # INVALID: bad_signature, digest_mismatch, chain_broken; exit 1
+receipt verify run.jsonl --trust-file trusted-keys.txt   # INVALID: bad_signature, digest_mismatch, chain_broken; exit 1
 ```
 
-`receipt verify` picks up `public_key.txt` and `anchor.txt` next to the receipt, and says so in its output. The public key
-only means something if it reached the verifier separately from the receipt.
-
-To stop whoever holds the key from rewriting the receipt later, anchor it in Sigstore's public Rekor log
-([below](#anchoring-in-a-public-log)):
-
-```sh
-receipt log-key > rekor.pub               # once; keep it, this is the key you pin
-receipt anchor run.jsonl --key agent.key  # public and permanent; writes run.jsonl.anchor.json
-receipt verify run.jsonl --log-key rekor.pub --require-anchor
-```
-
-The upload and offline check behind these commands were run once against the live log on 21 Nov 2026, with a throwaway key
-(see the anchoring section). The CLI wrappers themselves are covered by the local tests.
+For PQ receipts the verifier requires an explicitly supplied trusted key or `keyring-v1` file obtained independently of the receipt (adjacent `public_key.txt`, `anchor.txt`, and `<receipt>.anchor.json` are never auto-trusted).
+To anchor a PQ receipt independently, pass `--anchor <close hash>` or create a witness-signed PQ checkpoint (`agent-receipts/checkpoint-v1`) with `receipt checkpoint` and pass `--checkpoint` and `--witness-trust`.
+The historical Rekor v1 integration below is classical Ed25519ph/P-256 only and rejects ML-DSA receipts.
+See [PQC migration](PQC.md) for upgrade, keyring rotation, revocation, and compatibility guidance.
 
 Two ideas come from earlier work in this repository:
 
@@ -76,7 +68,7 @@ Two ideas come from earlier work in this repository:
 Failures are recorded, not dropped: a tool that raises gets an `error` record, a tool whose result cannot be stored gets one too
 (it ran, so the receipt says so), and a fenced call gets a `fenced` record.
 
-## Anchoring in a public log
+## Anchoring in a public log (legacy Ed25519 only)
 
 v0 had one blind spot: whoever holds the signing key can rewrite the whole receipt and re-sign it. `receipt anchor` closes most
 of it. It publishes the SHA-512 of the receipt's close record to [Sigstore's Rekor](https://docs.sigstore.dev/logging/overview/)
@@ -173,7 +165,7 @@ Wall clock 2.3 s, cost $0. Check the committed receipt yourself:
 
 ```sh
 cd agent-receipts
-python -m agent_receipts verify examples/mcp/out/receipt.jsonl --trust "$(cat examples/mcp/out/public_key.txt)" --anchor "$(cat examples/mcp/out/anchor.txt)"
+python -m agent_receipts verify examples/mcp/out/receipt.jsonl --allow-legacy-ed25519 --trust "$(cat examples/mcp/out/public_key.txt)" --anchor "$(cat examples/mcp/out/anchor.txt)"
 ```
 
 The first run of this example found a bug in the adapter: mcp 2.x renamed `isError` to `is_error`, the adapter only checked

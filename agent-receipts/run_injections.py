@@ -52,7 +52,7 @@ def main() -> int:
             inj.write_mutated(name, clean, other, repaired, "repair")
             revoked = EXPECTED["revoked"] if case.get("revoke") else ()
             anc = anchor if case.get("anchor") else None
-            rep = verify(signed, trusted={inj.ACTOR: real.public_hex}, anchor=anc, revoked=revoked)
+            rep = verify(signed, trusted={inj.ACTOR: real.public_hex}, anchor=anc, revoked=revoked, require_pq=False)
             got = {
                 "sdk": {"passes": rep.ok, "codes": sorted(rep.codes()), "stale": rep.stale,
                         "findings": [str(f) for f in rep.findings]},

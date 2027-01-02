@@ -4,5 +4,5 @@ from agent_receipts import verify as _verify
 
 
 def verify(path, revoked=(), anchor=None):
-    rep = _verify(path, check_signatures=False, revoked=revoked, anchor=anchor)
+    rep = _verify(path, check_signatures=False, revoked=revoked, anchor=anchor, require_pq=False)
     return {"passes": rep.ok, "codes": sorted(rep.codes()), "stale": rep.stale}
