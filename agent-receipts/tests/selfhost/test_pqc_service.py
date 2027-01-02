@@ -589,6 +589,69 @@ class PQServiceTests(unittest.TestCase):
         self.assertFalse(denied_all["allow_retry"])
         self.assertEqual(denied_all["code"], "RETRY_DENIED")
 
+    def test_mandate_constraints_fail_fast_and_invalid_source_config(self):
+        from agent_receipts.delegation import issue_mandate
+        from agent_receipts.selfhost import compare
+
+        now = self.now
+        # Unknown constraint keys like 'max' or 'prefix' MUST raise ValueError before signing
+        for bad_c in [
+            {"max": {"amount": 500}},
+            {"prefix": {"path": "/a"}},
+            {"max_values": {"amount": float("nan")}},
+            {"allowed_values": {"tier": []}},
+            {"record_id_prefix": ""},
+        ]:
+            with self.assertRaises(ValueError):
+                issue_mandate(
+                    signer=self.s.signer,
+                    mandate_id="m-bad",
+                    issuer="root@example.com",
+                    subject="agent-01",
+                    workflows=["order_ok"],
+                    issued_at=(now - dt.timedelta(minutes=1)).isoformat(),
+                    not_before=(now - dt.timedelta(minutes=1)).isoformat(),
+                    expires_at=(now + dt.timedelta(minutes=5)).isoformat(),
+                    constraints=bad_c,
+                )
+
+        # Valid constraints pass cleanly
+        good_m = issue_mandate(
+            signer=self.s.signer,
+            mandate_id="m-good",
+            issuer="root@example.com",
+            subject="agent-01",
+            workflows=["order_ok"],
+            issued_at=(now - dt.timedelta(minutes=1)).isoformat(),
+            not_before=(now - dt.timedelta(minutes=1)).isoformat(),
+            expires_at=(now + dt.timedelta(minutes=5)).isoformat(),
+            constraints={"max_values": {"amount": 500}, "record_id_prefix": "ord-"},
+        )
+        self.assertEqual(good_m["constraints"]["record_id_prefix"], "ord-")
+
+        # Unknown source kind returns inconclusive / invalid_source_config (distinct from source_unavailable)
+        st, det = compare(self.home, {"source": {"kind": "json_snapshot", "file": "x.json"}, "fields": {}}, "r1", {})
+        self.assertEqual(st, "inconclusive")
+        self.assertEqual(det[0]["reason"], "invalid_source_config")
+
+        st2, det2 = compare(self.home, {"source": {"kind": "snapshot"}, "fields": {}}, "r1", {})
+        self.assertEqual(st2, "inconclusive")
+        self.assertEqual(det2[0]["reason"], "invalid_source_config")
+
+        # Real snapshot with bool field_types rejects stringified "true" and accepts True
+        snap = self.home / "bool-snap.json"
+        snap.write_text(json.dumps({"b-str": {"approved": "true"}, "b-ok": {"approved": True}}))
+        wf = {
+            "source": {"kind": "snapshot", "file": "bool-snap.json"},
+            "fields": {"approved": {"pointer": "/approved"}},
+            "field_types": {"approved": "bool"},
+        }
+        st_bad, det_bad = compare(self.home, wf, "b-str", {"approved": True})
+        self.assertEqual(st_bad, "mismatch")
+        self.assertTrue(any(d.get("reason") == "schema_type_mismatch" for d in det_bad))
+        st_ok, _ = compare(self.home, wf, "b-ok", {"approved": True})
+        self.assertEqual(st_ok, "match")
+
 
 if __name__ == "__main__":
     unittest.main()

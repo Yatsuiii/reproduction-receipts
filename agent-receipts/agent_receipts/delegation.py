@@ -52,6 +52,36 @@ def parse_utc(value: Any) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
+def _validate_constraints(constraints: Any) -> list[str]:
+    if not isinstance(constraints, dict):
+        return ["constraints must be a dict"]
+    allowed_keys = {"max_values", "min_values", "allowed_values", "record_id_prefix"}
+    unknown = sorted(set(constraints) - allowed_keys)
+    errors: list[str] = []
+    if unknown:
+        errors.append(f"unknown constraint key(s): {', '.join(unknown)} (allowed: {', '.join(sorted(allowed_keys))})")
+    for bound_key in ("max_values", "min_values"):
+        if bound_key in constraints:
+            mapping = constraints[bound_key]
+            if not isinstance(mapping, dict) or not all(isinstance(k, str) and _is_number(v) for k, v in mapping.items()):
+                errors.append(f"{bound_key} must map string field names to finite numbers")
+    if "allowed_values" in constraints:
+        mapping = constraints["allowed_values"]
+        if not isinstance(mapping, dict) or not all(isinstance(k, str) and isinstance(v, list) and len(v) > 0 for k, v in mapping.items()):
+            errors.append("allowed_values must map string field names to non-empty lists")
+        else:
+            try:
+                for vals in mapping.values():
+                    for item in vals:
+                        canonical(item)
+            except (TypeError, ValueError):
+                errors.append("allowed_values contains non-canonical value")
+    if "record_id_prefix" in constraints:
+        if not isinstance(constraints["record_id_prefix"], str) or not constraints["record_id_prefix"]:
+            errors.append("record_id_prefix must be a non-empty string")
+    return errors
+
+
 def issue_mandate(
     *,
     signer: SignerBase,
@@ -73,13 +103,17 @@ def issue_mandate(
     """
     is_pq = signer.algorithm in PQ_ALGORITHMS
     fmt = PQ_DELEGATION_FORMAT if is_pq else DELEGATION_FORMAT
+    norm_constraints = dict(constraints or {})
+    constraint_errors = _validate_constraints(norm_constraints)
+    if constraint_errors:
+        raise ValueError("invalid mandate constraints: " + "; ".join(constraint_errors))
     mandate: dict[str, Any] = {
         "format": fmt,
         "mandate_id": mandate_id,
         "issuer": issuer,
         "subject": subject,
         "workflows": sorted(set(workflows)),
-        "constraints": dict(constraints or {}),
+        "constraints": norm_constraints,
         "issued_at": issued_at,
         "not_before": not_before,
         "expires_at": expires_at,
@@ -134,31 +168,8 @@ def _validate_mandate_shape(mandate: Any) -> list[str]:
     if not isinstance(wfs, list) or not wfs or not all(isinstance(w, str) and SAFE_ID.fullmatch(w) for w in wfs):
         reasons.append("mandate_malformed")
     constraints = mandate.get("constraints", {})
-    if not isinstance(constraints, dict):
+    if _validate_constraints(constraints):
         reasons.append("mandate_malformed")
-    else:
-        allowed_keys = {"max_values", "min_values", "allowed_values", "record_id_prefix"}
-        if not set(constraints).issubset(allowed_keys):
-            reasons.append("mandate_malformed")
-        for bound_key in ("max_values", "min_values"):
-            if bound_key in constraints:
-                mapping = constraints[bound_key]
-                if not isinstance(mapping, dict) or not all(isinstance(k, str) and _is_number(v) for k, v in mapping.items()):
-                    reasons.append("mandate_malformed")
-        if "allowed_values" in constraints:
-            mapping = constraints["allowed_values"]
-            if not isinstance(mapping, dict) or not all(isinstance(k, str) and isinstance(v, list) and len(v) > 0 for k, v in mapping.items()):
-                reasons.append("mandate_malformed")
-            else:
-                try:
-                    for vals in mapping.values():
-                        for item in vals:
-                            canonical(item)
-                except (TypeError, ValueError):
-                    reasons.append("mandate_malformed")
-        if "record_id_prefix" in constraints:
-            if not isinstance(constraints["record_id_prefix"], str) or not constraints["record_id_prefix"]:
-                reasons.append("mandate_malformed")
     if "subject_key" in mandate:
         sub_alg = trust_algorithm(mandate["subject_key"])
         if fmt == PQ_DELEGATION_FORMAT:

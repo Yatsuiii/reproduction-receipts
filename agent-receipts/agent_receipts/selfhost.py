@@ -249,17 +249,27 @@ def validate_rest_source_config(source: dict) -> None:
             raise ValueError(f"missing required environment variable for REST connector: {bearer_env}")
 
 
+class SourceConfigError(ValueError):
+    """Raised when a workflow source configuration is invalid or unsupported."""
+
+
 def read_source(home, source, record_id):
+    if not isinstance(source, dict) or "kind" not in source:
+        raise SourceConfigError("source config must be a dict containing 'kind'")
     kind = source["kind"]
     if kind == "snapshot":
+        if not isinstance(source.get("file"), str) or not source["file"].strip():
+            raise SourceConfigError("snapshot source requires non-empty 'file' field")
         target = (home / source["file"]).resolve()
         if not target.is_relative_to(home.resolve()):
-            raise ValueError("snapshot must live inside service data directory")
+            raise SourceConfigError("snapshot must live inside service data directory")
         obj = load_json(target)
         if not isinstance(obj, dict):
             raise ValueError("snapshot must be a JSON object keyed by record ID")
         return obj.get(record_id, MISSING)
     if kind == "rest":
+        if not isinstance(source.get("url"), str) or not source["url"].strip():
+            raise SourceConfigError("rest source requires non-empty 'url' field")
         # The customer administrator chooses the endpoint; callers cannot pass URLs.
         validate_rest_source_config(source)
         template = source["url"]
@@ -282,7 +292,7 @@ def read_source(home, source, record_id):
             json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs),
             source.get("record_pointer", ""),
         )
-    raise ValueError("unknown source kind")
+    raise SourceConfigError(f"unknown source kind: {kind!r}")
 
 
 def _pointer_covered_keys(workflow: dict) -> set[str]:
@@ -376,6 +386,8 @@ def compare(
 ):
     try:
         record = read_source(home, workflow["source"], record_id)
+    except SourceConfigError as exc:
+        return "inconclusive", [{"reason": "invalid_source_config", "detail": str(exc)}]
     except TimeoutError:
         return "inconclusive", [{"reason": "source_timeout"}]
     except urllib.error.HTTPError as exc:
