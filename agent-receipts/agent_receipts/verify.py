@@ -39,6 +39,7 @@ FAILURES = (
     "legacy_disallowed",
 )
 WARNINGS = ("stale",)
+UNKNOWN_ONLY_FAILURES = frozenset(("anchor_missing", "unsupported_crypto"))
 
 _COMMON_LEGACY = {"type": str, "format": str, "session": str, "seq": int, "t": (int, float), "key": str, "sig": str}
 _COMMON_PQ = {
@@ -82,6 +83,19 @@ class Report:
     def ok(self) -> bool:
         return not any(f.code in FAILURES for f in self.findings)
 
+    @property
+    def verdict_class(self) -> str:
+        if self.ok:
+            return "VALID"
+        fail_codes = {f.code for f in self.findings if f.code in FAILURES}
+        if fail_codes and fail_codes.issubset(UNKNOWN_ONLY_FAILURES):
+            return "UNKNOWN"
+        return "INVALID"
+
+    @property
+    def abstention(self) -> bool:
+        return self.verdict_class == "UNKNOWN"
+
     def codes(self) -> set:
         return {f.code for f in self.findings} or {"ok"}
 
@@ -90,7 +104,8 @@ class Report:
 
     def to_dict(self) -> dict:
         return {
-            "path": self.path, "ok": self.ok, "codes": sorted(self.codes()),
+            "path": self.path, "ok": self.ok, "verdict_class": self.verdict_class,
+            "abstention": self.abstention, "codes": sorted(self.codes()),
             "actor": self.actor, "session": self.session, "calls": self.calls,
             "close_hash": self.close_hash, "format": self.format,
             "legacy": self.legacy, "post_quantum": self.post_quantum,

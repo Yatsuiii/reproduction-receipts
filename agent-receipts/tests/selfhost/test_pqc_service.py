@@ -8,8 +8,21 @@ from unittest.mock import patch
 
 from agent_receipts import PQ_ROOT_ALGORITHM, PQSigner, PQUnavailable, Signer, sha256_json
 from agent_receipts.delegation import issue_mandate
-from agent_receipts.pqc import PQ_ALGORITHM, PQ_OUTCOME_FORMAT, PQ_REVOCATIONS_FORMAT
-from agent_receipts.selfhost import Store, create_app, initialize, signature_ok
+from agent_receipts.pqc import (
+    PQ_ALGORITHM,
+    PQ_OUTCOME_FORMAT,
+    PQ_REVOCATIONS_FORMAT,
+    build_keyring,
+    make_keyring_entry,
+)
+from agent_receipts.selfhost import (
+    ActiveKeyRevokedError,
+    ServiceError,
+    Store,
+    create_app,
+    initialize,
+    signature_ok,
+)
 
 try:
     PQSigner.generate()
@@ -174,7 +187,255 @@ class PQServiceTests(unittest.TestCase):
             s = Store(h, clock=lambda: self.now)
             out = s.run({"action_id": "leg", "workflow": "cancel_subscription", "record_id": "sub-001", "expected": {}})["receipt"]
             self.assertEqual(out["status"], "match")
+            self.assertEqual(out["verdict_class"], "MATCH")
+            self.assertFalse(out["abstention"])
             self.assertTrue(signature_ok(out, s.signer.trust_key))
+
+    def test_active_key_revoked_fails_closed_503_with_zero_receipts(self):
+        active_kid = self.s.signer.key_id
+        # Initial receipt signed before revocation succeeds
+        r0 = self.client.post("/api/checks", headers=self.submit, json=self.req(self.mandate(), action="before-rev"))
+        self.assertEqual(r0.status_code, 200, r0.text)
+        before_receipt = r0.json()["receipt"]
+
+        # Revoke active key with default auto_rotate=False -> fail closed until operator rotates
+        rev = self.client.post(
+            "/api/keys/revoke",
+            headers=self.admin,
+            json={"key_id": active_kid, "reason": "active_compromise"},
+        )
+        self.assertEqual(rev.status_code, 200, rev.text)
+        self.assertFalse(rev.json()["auto_rotated"])
+
+        # New check MUST return 503 active_key_revoked and persist ZERO receipt
+        r_new = self.client.post("/api/checks", headers=self.submit, json=self.req(self.mandate(), action="after-rev"))
+        self.assertEqual(r_new.status_code, 503, r_new.text)
+        self.assertEqual(r_new.json()["error"], "active_key_revoked")
+        with self.assertRaises(ServiceError) as e_hist:
+            self.s.history("after-rev")
+        self.assertEqual(e_hist.exception.status, 404)
+        self.assertEqual(self.s.usage()["used"], 1)
+
+        # Recheck MUST return 503 active_key_revoked and leave prior history intact
+        r_rc = self.client.post("/api/rechecks", headers=self.admin, json={"action_id": "before-rev"})
+        self.assertEqual(r_rc.status_code, 503, r_rc.text)
+        self.assertEqual(r_rc.json()["error"], "active_key_revoked")
+        self.assertEqual(len(self.s.history("before-rev")), 1)
+        self.assertEqual(self.s.history("before-rev")[0], before_receipt)
+
+        # Revocations snapshot MUST also refuse to sign while active key is revoked
+        r_snap = self.client.get("/api/revocations", headers=self.admin)
+        self.assertEqual(r_snap.status_code, 503, r_snap.text)
+        self.assertEqual(r_snap.json()["error"], "active_key_revoked")
+
+        # Direct Store call raises ActiveKeyRevokedError (RuntimeError)
+        with self.assertRaises(ActiveKeyRevokedError) as exc_ctx:
+            self.s.revocations_snapshot()
+        self.assertEqual(exc_ctx.exception.code, "active_key_revoked")
+
+        # After operator rotates, signing resumes and previously refused action_id works cleanly
+        rot = self.client.post("/api/keys/rotate", headers=self.admin, json={"reason": "recovery"})
+        self.assertEqual(rot.status_code, 200, rot.text)
+        r_retry = self.client.post("/api/checks", headers=self.submit, json=self.req(self.mandate(), action="after-rev"))
+        self.assertEqual(r_retry.status_code, 200, r_retry.text)
+        self.assertEqual(r_retry.json()["receipt"]["key_id"], rot.json()["new_key_id"])
+        self.assertEqual(r_retry.json()["receipt"]["status"], "match")
+
+    def test_revoke_active_key_with_auto_rotate_atomic_and_auth_checks(self):
+        old_kid = self.s.signer.key_id
+        # Non-admin rejected on rotate and revoke
+        self.assertEqual(
+            self.client.post("/api/keys/rotate", headers=self.submit, json={}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.post("/api/keys/revoke", headers=self.submit, json={"key_id": old_kid}).status_code,
+            401,
+        )
+        # Non-bool auto_rotate rejected
+        self.assertEqual(
+            self.client.post("/api/keys/revoke", headers=self.admin, json={"key_id": old_kid, "auto_rotate": "yes"}).status_code,
+            400,
+        )
+        # Non-service keyring actor cannot be revoked via service key endpoint
+        issuer_signer = PQSigner.generate()
+        ikid, ientry = make_keyring_entry(actor="external-issuer", trust_key=issuer_signer.trust_key, status="active")
+        ring = json.loads((self.home / "keyring.json").read_text())
+        ring["keys"][ikid] = ientry
+        (self.home / "keyring.json").write_text(json.dumps(build_keyring(ring["keys"])))
+        cross = self.client.post("/api/keys/revoke", headers=self.admin, json={"key_id": ikid})
+        self.assertEqual(cross.status_code, 403, cross.text)
+        self.assertEqual(cross.json()["error"], "cross_actor_key_mutation")
+
+        # auto_rotate=True atomically revokes old key and activates a fresh key in one call
+        rev = self.client.post(
+            "/api/keys/revoke",
+            headers=self.admin,
+            json={"key_id": old_kid, "reason": "compromise_rotate", "auto_rotate": True},
+        )
+        self.assertEqual(rev.status_code, 200, rev.text)
+        body = rev.json()
+        self.assertTrue(body["auto_rotated"])
+        self.assertNotEqual(body["new_key_id"], old_kid)
+        live_ring = self.client.get("/api/keyring", headers=self.admin).json()
+        self.assertEqual(live_ring["keys"][old_kid]["status"], "revoked")
+        self.assertEqual(live_ring["keys"][body["new_key_id"]]["status"], "active")
+        # Non-service issuer entry remained untouched (not demoted to verify_only)
+        self.assertEqual(live_ring["keys"][ikid]["status"], "active")
+
+        # Signing immediately works under the newly rotated key
+        r_post = self.client.post("/api/checks", headers=self.submit, json=self.req(self.mandate(), action="after-auto-rot"))
+        self.assertEqual(r_post.status_code, 200, r_post.text)
+        self.assertEqual(r_post.json()["receipt"]["key_id"], body["new_key_id"])
+
+    def test_concurrent_revoke_vs_sign_never_persists_revoked_signature(self):
+        import concurrent.futures
+        revoked_kid = self.s.signer.key_id
+        # Pre-seed an alternate Store instance hitting the exact same home directory
+        other_store = Store(self.home, clock=lambda: self.now)
+
+        def sign_one(i):
+            try:
+                out = self.s.run(self.req(self.mandate(), action=f"race-{i}"))
+                return ("signed", out["receipt"]["key_id"], f"race-{i}")
+            except ActiveKeyRevokedError:
+                return ("refused", None, f"race-{i}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
+            futs = [pool.submit(sign_one, i) for i in range(6)]
+            rev_fut = pool.submit(other_store.revoke_key, revoked_kid, "race_revoke")
+            rev_res = rev_fut.result()
+            outcomes = [f.result() for f in futs]
+
+        self.assertEqual(rev_res["status"], "revoked")
+        # Every refused action must have ZERO persisted receipts
+        for kind, _kid, act in outcomes:
+            if kind == "refused":
+                with self.assertRaises(ServiceError):
+                    self.s.history(act)
+        # After revocation completes, NO new signature can ever succeed under revoked_kid
+        with self.assertRaises(ActiveKeyRevokedError):
+            self.s.run(self.req(self.mandate(), action="post-race-must-fail"))
+
+    def test_tenant_and_actor_boundary_enforcement(self):
+        cfg = json.loads((self.home / "config.json").read_text())
+        cfg["tenant_id"] = "tenant-alpha"
+        (self.home / "config.json").write_text(json.dumps(cfg))
+        client = TestClient(create_app(self.home, clock=lambda: self.now))
+
+        # Wrong tenant rejected on rotate/revoke/checks
+        bad_hdr = {**self.admin, "X-Tenant-ID": "tenant-beta"}
+        self.assertEqual(client.post("/api/keys/rotate", headers=bad_hdr, json={}).status_code, 403)
+        self.assertEqual(
+            client.post("/api/keys/revoke", headers=bad_hdr, json={"key_id": self.s.signer.key_id}).status_code,
+            403,
+        )
+        ok_req = self.req(self.mandate(), action="t-act-1")
+        ok_req["tenant_id"] = "tenant-alpha"
+        r1 = client.post("/api/checks", headers={**self.submit, "X-Tenant-ID": "tenant-alpha"}, json=ok_req)
+        self.assertEqual(r1.status_code, 200, r1.text)
+        # Cross-actor reuse of the same action_id fails cleanly (403 cross_actor_action_id)
+        cross_actor = self.req(self.mandate(subject="other-agent"), action="t-act-1")
+        cross_actor["delegation"]["actor"] = "other-agent"
+        cross_actor["tenant_id"] = "tenant-alpha"
+        r2 = client.post("/api/checks", headers={**self.submit, "X-Tenant-ID": "tenant-alpha"}, json=cross_actor)
+        self.assertEqual(r2.status_code, 403, r2.text)
+        self.assertEqual(r2.json()["error"], "cross_actor_action_id")
+
+    def test_operational_fault_coverage_and_unknown_abstention(self):
+        orders_file = self.home / "orders-ext.json"
+        orders_file.write_text(json.dumps({
+            "ord-clean": {"status": "cancelled", "amount_cents": 1500, "version": 3, "attempt_count": 1},
+            "ord-extra": {"status": "cancelled", "amount_cents": 1500, "cancel_reason": "wrong_item", "version": 3, "attempt_count": 1},
+            "ord-null": {"status": "cancelled", "amount_cents": None, "version": 3, "attempt_count": 1},
+            "ord-stale": {"status": "cancelled", "amount_cents": 1500, "version": 1, "attempt_count": 1},
+            "ord-dup": {"status": "cancelled", "amount_cents": 1500, "version": 3, "attempt_count": 2},
+            "ord-partial": {"status": "cancelled", "amount_cents": 999, "version": 3, "attempt_count": 1},
+        }))
+        cfg = json.loads((self.home / "config.json").read_text())
+        cfg["workflows"]["order_strict"] = {
+            "source": {"kind": "snapshot", "file": "orders-ext.json"},
+            "strict_fields": True,
+            "required_fields": ["status", "amount_cents"],
+            "version_pointer": "/version",
+            "attempt_count_pointer": "/attempt_count",
+            "fields": {
+                "status": {"pointer": "/status", "equals": "cancelled"},
+                "amount_cents": {"pointer": "/amount_cents"},
+            },
+        }
+        (self.home / "config.json").write_text(json.dumps(cfg))
+        s = Store(self.home, clock=lambda: self.now)
+
+        # Clean multi-field check matches
+        ok = s.run({
+            "action_id": "op-ok", "workflow": "order_strict", "record_id": "ord-clean",
+            "expected": {"amount_cents": 1500}, "expected_min_version": 2, "idempotency_key": "idem-1",
+        })["receipt"]
+        self.assertEqual(ok["status"], "match")
+        self.assertEqual(ok["verdict_class"], "MATCH")
+        self.assertFalse(ok["abstention"])
+
+        # Reusing same idempotency_key on a different action_id returns 409
+        with self.assertRaises(ServiceError) as e_idem:
+            s.run({
+                "action_id": "op-ok-dup", "workflow": "order_strict", "record_id": "ord-clean",
+                "expected": {"amount_cents": 1500}, "idempotency_key": "idem-1",
+            })
+        self.assertEqual(e_idem.exception.status, 409)
+        self.assertEqual(e_idem.exception.code, "idempotency_key_conflict")
+
+        # Unconfigured expected sub-field (cancel_reason) MUST abstain UNKNOWN, never false match
+        unconf_exp = s.run({
+            "action_id": "op-unconf-exp", "workflow": "order_strict", "record_id": "ord-clean",
+            "expected": {"amount_cents": 1500, "cancel_reason": "buyer_remorse"},
+        })["receipt"]
+        self.assertEqual(unconf_exp["status"], "inconclusive")
+        self.assertEqual(unconf_exp["verdict_class"], "UNKNOWN")
+        self.assertTrue(unconf_exp["abstention"])
+        self.assertTrue(any(c.get("reason") == "unconfigured_expected_field" for c in unconf_exp["checks"]))
+
+        # strict_fields catches unconfigured cancel_reason in authoritative readback
+        unconf_rec = s.run({
+            "action_id": "op-unconf-rec", "workflow": "order_strict", "record_id": "ord-extra",
+            "expected": {"amount_cents": 1500},
+        })["receipt"]
+        self.assertEqual(unconf_rec["verdict_class"], "UNKNOWN")
+        self.assertTrue(unconf_rec["abstention"])
+        self.assertTrue(any(c.get("reason") == "unconfigured_record_field" for c in unconf_rec["checks"]))
+
+        # Partial readback null field abstains UNKNOWN
+        null_rec = s.run({
+            "action_id": "op-null", "workflow": "order_strict", "record_id": "ord-null",
+            "expected": {"amount_cents": 1500},
+        })["receipt"]
+        self.assertEqual(null_rec["verdict_class"], "UNKNOWN")
+        self.assertTrue(any(c.get("reason") == "partial_readback_null_field" for c in null_rec["checks"]))
+
+        # Stale readback (version 1 < expected_min_version 2) abstains UNKNOWN
+        stale_rec = s.run({
+            "action_id": "op-stale", "workflow": "order_strict", "record_id": "ord-stale",
+            "expected": {"amount_cents": 1500}, "expected_min_version": 2,
+        })["receipt"]
+        self.assertEqual(stale_rec["verdict_class"], "UNKNOWN")
+        self.assertTrue(any(c.get("reason") == "stale_readback" for c in stale_rec["checks"]))
+
+        # Duplicate non-idempotent side effect (attempt_count 2 != 1) reports mismatch
+        dup_rec = s.run({
+            "action_id": "op-dup", "workflow": "order_strict", "record_id": "ord-dup",
+            "expected": {"amount_cents": 1500},
+        })["receipt"]
+        self.assertEqual(dup_rec["status"], "mismatch")
+        self.assertEqual(dup_rec["verdict_class"], "MISMATCH")
+        self.assertTrue(any(c.get("reason") == "duplicate_side_effect_detected" for c in dup_rec["checks"]))
+
+        # Partial side effect on linked field (status matches, amount_cents differs) reports mismatch
+        part_rec = s.run({
+            "action_id": "op-partial", "workflow": "order_strict", "record_id": "ord-partial",
+            "expected": {"amount_cents": 1500},
+        })["receipt"]
+        self.assertEqual(part_rec["status"], "mismatch")
+        self.assertEqual(part_rec["verdict_class"], "MISMATCH")
 
 
 if __name__ == "__main__":

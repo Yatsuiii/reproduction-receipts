@@ -1,19 +1,24 @@
-# Agent Receipts | customer-hosted pilot release (`0.0.1+pilot.1`)
+# Agent Receipts | customer-hosted self-hosted verifier (`0.1.0`)
 
-This adds independent outcome verification and delegation checks to the frozen MIT-licensed Agent Receipts signing SDK (`agent-receipts/0`, `v0.0.1`). It runs inside your own machine or private server. It compares an approved business action with a separately obtained record (a local snapshot or an administrator-configured read-only HTTP endpoint), signs the result with Ed25519, keeps a local SQLite history, and shows exceptions. It never executes or retries the underlying business operation.
+This adds independent outcome verification and pre-execution delegation checks to the Agent Receipts signing SDK (`agent-receipts/1` ML-DSA-65 default, with legacy `agent-receipts/0` Ed25519 read/verify compatibility). It runs inside your own machine or private server. It compares an approved business action with a separately obtained record (a local snapshot or an administrator-configured read-only HTTP endpoint), signs the result with **FIPS 204 ML-DSA-65** by default (or opt-in ML-DSA-87 for root authority keys), keeps a local SQLite history, and shows exceptions. It never executes or retries the underlying business operation.
 
-**Status and trust boundaries:** pilot software (`0.0.1+pilot.1`). Local HTTP/API, crash-safe concurrency, verifier regression fixes, and persistence are tested locally (`30/30` selfhost tests, `6/6` verifier regression tests, `9/9` frozen SDK files unchanged); the Docker image must be built and smoke-tested on a container-capable host before container rollout. Production vendor adapters, SSO, role-specific per-workflow access, backup/restore automation, retention automation, signed commercial licenses, and high availability are not shipped. This does not claim regulatory compliance or accredited certification.
+**Status and trust boundaries:** pilot/self-hosted software (`0.1.0`). Local HTTP/API, crash-safe concurrency, verifier regression fixes, active-key revocation enforcement, and persistence are covered by unit tests; the Docker image must be built and smoke-tested on a container-capable host before container rollout. Production vendor adapters, SSO, role-specific per-workflow access, backup/restore automation, retention automation, signed commercial licenses, and high availability are not shipped. This does not claim regulatory compliance or accredited certification.
 
-**Critical enforcement boundary:** In this pilot release, the delegation check gates **verification reads** inside `POST /api/checks` (zero destination read on denial, emitting a signed `denied` receipt). It does **not** stop an AI agent from mutating an external system unless the customer integrates an enforcement hook/proxy in front of the agent's write tool. Similarly, a `match` receipt proves only that the **configured** destination fields matched expected values at check time (in our public 460-run Sierra `tau-bench` replay producing `466` signed receipts across `278` comparable runs, a 4-field order config caught `123/132` full-DB mismatches and missed `9` unconfigured sub-field discrepancies).
+**Honest cryptographic and component boundaries:**
+- **Formats:** Default operational outputs use `agent-receipts/outcome-v2` and `agent-receipts/revocations-v2` signed with ML-DSA-65 (`ark2_<32-hex>` compact `key_id`, no embedded public keys, canonical unpadded base64url signatures, FIPS 204 context purpose binding). Multi-key rotation and revocation use `agent-receipts/keyring-v1`. Historical legacy `agent-receipts/0`, `outcome-v1`, and `revocations-v1` (Ed25519) remain verifiable only when explicitly allowed.
+- **Key serialization:** PQ private keys use tagged 32-byte seeds (`ML-DSA-65:<hex>` / `ML-DSA-87:<hex>`) and RFC 9881 seed-only PKCS#8 DER (54 bytes, `[0] IMPLICIT` inner tag `0x80`). `expandedKey` and `both` forms are rejected.
+- **Unanchored key-holder rewrite risk:** An administrator or attacker holding the active signing key and local SQLite DB can rewrite unanchored local history. Export verification keys/keyrings and receipts separately, or pin an independent PQ-signed checkpoint (`agent-receipts/checkpoint-v1`) verified against a separate witness trust key. Do **not** treat unanchored local receipts as tamper-evident against the key holder.
+- **Classical-only components (not post-quantum):** Sigstore Rekor v1 (`rekor.py`) uses classical Ed25519ph/P-256 signatures and rejects ML-DSA receipts. The separate browser/Pyodide demo (`agentreceipts-efd77ec`) and `amplify-receipts-workbench` are unmigrated classical components and are not post-quantum.
+- **Critical enforcement boundary:** In this service, the delegation check gates **verification reads** inside `POST /api/checks` (zero destination read on denial, emitting a signed `denied` receipt). It does **not** stop an AI agent from mutating an external system unless the customer integrates an enforcement hook/proxy in front of the agent's write tool.
 
 ## Install from wheel or source (Python 3.10+, 3.12 recommended)
 
-From a built pilot wheel:
+From a built wheel:
 
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-pip install 'agent_receipts-0.0.1+pilot.1-py3-none-any.whl[selfhost]'
+pip install 'agent_receipts-0.1.0-py3-none-any.whl[selfhost]'
 ```
 
 Or from the `agent-receipts` source directory:
@@ -24,26 +29,22 @@ python -m venv .venv
 pip install '.[selfhost]'
 ```
 
+The `selfhost` extra installs `cryptography>=48,<55` for native OpenSSL FIPS 204 ML-DSA-65/87 support. Missing native PQ support raises `PQUnavailable` (`RuntimeError`) loudly and never silently falls back to classical signing.
+
 ## Quick start (synthetic demo or real benchmark states)
 
-Initialize a local service directory and run the synthetic walkthrough:
+Initialize a local service directory (ML-DSA-65 default, creating `evidence.key`, `evidence.pub`, `keys/<key_id>.key`, and `keyring.json`):
 
 ```sh
 python -m agent_receipts.selfhost --home ./receipt-data init --demo
 python -m agent_receipts.selfhost --home ./receipt-data serve
 ```
 
-Or run the short real-benchmark pilot demo against pinned Sierra `tau-bench` trajectories (`sierra-research/tau-bench` commit `59a200c6d575d595120f1cb70fea53cef0632f6b`):
+Use `--algorithm ML-DSA-87` for an ML-DSA-87 root home or `--algorithm Ed25519` only for legacy compatibility testing.
 
-```sh
-python examples/pilot_tau_bench_demo.py --tau-bench-dir /path/to/tau-bench
-```
+Open http://127.0.0.1:8765. Paste the contents of `receipt-data/admin.token`. The demonstration uses synthetic source records solely to exercise the software.
 
-That runs in a few seconds against real recorded retail DB states (`Task 74/0`, `Task 79/0`, `Task 83/0`, plus the `Task 66/3` unconfigured `cancel_reason` boundary case) and runs offline CLI verification (`VALID` on authentic receipts, `INVALID` on a deliberate tamper).
-
-Open http://127.0.0.1:8765. Paste the contents of `receipt-data/admin.token`. This demonstration uses synthetic source records solely to exercise the software. They are not production/customer outcomes or the separate public benchmark report.
-
-In a second shell, submit two actions and open the report again:
+In a second shell, submit two actions:
 
 ```sh
 SUBMIT=$(cat receipt-data/submit.token)
@@ -51,7 +52,7 @@ curl -s http://127.0.0.1:8765/api/checks -H "Authorization: Bearer $SUBMIT" -H '
 curl -s http://127.0.0.1:8765/api/checks -H "Authorization: Bearer $SUBMIT" -H 'Content-Type: application/json' -d '{"action_id":"a-002","workflow":"cancel_subscription","record_id":"sub-002","expected":{}}'
 ```
 
-The first matches, the second is a shipment mismatch. Also try the `refund` workflow with record `refund-002` and `expected: {"amount_cents":2400}`, or `order_update` with `order-001` and `expected: {"shipping_postcode":"10001"}`. The action ID is an opaque unique identifier supplied by the company's trusted orchestration system. Record IDs support letters, digits, underscore and hyphen. Do not include customer PII in action IDs.
+The first matches (`status: "match"`, `verdict_class: "MATCH"`), the second is a shipment mismatch (`status: "mismatch"`, `verdict_class: "MISMATCH"`). Record IDs support letters, digits, underscore and hyphen. Do not include customer PII in action IDs.
 
 ## Docker preview (build required)
 
@@ -63,66 +64,85 @@ docker compose up -d
 docker compose exec agent-receipts cat /data/admin.token
 ```
 
-The port is bound to loopback on the host. Docker Compose uses a named persistent volume. Keep the container behind an authenticated TLS reverse proxy or private network; never expose the raw development endpoint to the public internet. Restrict egress at the host/network to approved destination APIs; the app has no vendor telemetry, model API or remote logging. The container image installs dependencies during build, not during each check.
+The port is bound to loopback on the host. Keep the container behind an authenticated TLS reverse proxy or private network; never expose the raw development endpoint to the public internet. Restrict egress at the host/network to approved destination APIs; the app has no vendor telemetry, model API, or remote logging.
 
-## Configure for a pilot
+## Configure workflows, completeness checks, and `UNKNOWN` abstention
 
-Initialize without `--demo` for an empty config. Edit `config.json` locally, restart the service. An administrator defines each named workflow and expected fields. Static `equals` values cannot be changed by the submitter. For dynamic values the caller must be the business's trusted request/approval system (e.g. an automation orchestrator or reviewed manifest), **not the untrusted agent generating its own success claims**.
+Edit `config.json` locally and restart the service. An administrator defines each named workflow, its read-only source, and expected fields. Static `equals` values cannot be overridden by the submitter (overriding returns `400`).
 
 Example config fragment:
 
 ```json
 {
   "monthly_limit": 10000,
+  "require_pq_delegation": true,
   "workflows": {
     "refund": {
       "source": {
         "kind": "rest",
         "url": "https://payments.example.test/refunds/{id}",
-        "bearer_env": "PAYMENT_READ_TOKEN"
+        "bearer_env": "PAYMENT_READ_TOKEN",
+        "timeout_seconds": 5
       },
+      "strict_fields": true,
+      "required_fields": ["status", "amount_cents", "reason"],
+      "ignored_fields": ["id", "updated_at"],
+      "version_pointer": "/version",
+      "attempt_count_pointer": "/attempt_count",
       "fields": {
         "status": {"pointer": "/status", "equals": "posted"},
-        "amount_cents": {"pointer": "/amount_cents"}
+        "amount_cents": {"pointer": "/amount_cents"},
+        "reason": {"pointer": "/reason"}
       }
     }
   }
 }
 ```
 
-This is a placeholder adapter contract, not a tested vendor integration. Replace endpoint and pointers with the actual provider API. The REST reader makes **GET only** requests to the admin-defined destination, refuses redirects, allows plain HTTP only on loopback, limits responses to 4 MiB, and uses a 5-second socket timeout. A normal response, even from a trusted endpoint, is not proof of authorization; configure field comparisons from business intent. Supply read-only tokens via environment secret injection. Other credential formats require adapters. For CSV/export workflows, an independent trusted process can generate a JSON object keyed by record ID in the local state directory; publish updates atomically. Snapshot freshness is owned by that process; a stale snapshot can yield a stale answer. Treat missing or unavailable data as inconclusive, not success.
+Operational fault coverage and explicit abstention (`status: "inconclusive"`, `verdict_class: "UNKNOWN"`, `abstention: true`):
+- **Unconfigured expected fields:** Passing a key in `expected` that is not configured in `workflow.fields` never returns a false `match`; it returns `UNKNOWN` with reason `unconfigured_expected_field`.
+- **Partial readback and `required_fields`:** Missing or `null` values for any configured field (unless `"allow_null": true` or `"equals": null`) or any `required_fields` entry (workflow-level or request-level) return `UNKNOWN` (`partial_readback_missing_field`, `partial_readback_null_field`, `required_field_missing`, `required_field_null`).
+- **`strict_fields: true`:** Also abstains (`UNKNOWN`, `unconfigured_record_field`) if the authoritative destination record contains extra fields not covered by `fields`, `version_pointer`, `attempt_count_pointer`, or `ignored_fields` (closing the unconfigured sub-field blind spot such as `cancel_reason`).
+- **Source failures and timeouts:** Timeouts return `UNKNOWN` (`source_timeout`); unreadable sources, redirects, or missing records return `UNKNOWN` (`source_unavailable` / `record_not_found`).
+- **Version monotonicity / stale readback:** Supply optional `expected_min_version` (integer or timezone-aware ISO-8601 timestamp) with workflow `version_pointer`. If the authoritative readback returns an older version, the service abstains with `UNKNOWN` (`stale_readback`).
+- **Duplicate retries / non-idempotent side effects:** Optional `idempotency_key` rejects reuse across a different `action_id` with HTTP `409` (`idempotency_key_conflict`). Optional workflow `attempt_count_pointer` (with optional request `expected_attempt_count`, default `1`) flags extra side effects as `mismatch` (`duplicate_side_effect_detected`).
 
-## Endpoints and commercial limits
+The REST reader makes **GET only** requests to the admin-defined destination, refuses redirects, allows plain HTTP only on loopback, limits responses to 4 MiB, and defaults to a 5-second socket timeout (configurable up to 30 seconds).
 
-- `POST /api/checks`: submit or admin token. Bounded 3-phase crash-safe reservation (short SQLite write tx -> network/delegation evaluation outside any DB lock -> fenced finalization tx). An idempotent action ID with identical input returns the existing receipt; reusing it with different input is a `409` conflict. Each new ID counts once toward the month in UTC, even if inconclusive or denied. Returns usage and an 80% warning.
-- `POST /api/rechecks`: admin only; up to three extra attempts per action (bounded atomically under concurrency), with retained evidence and no additional monthly charge. Re-evaluates live revocations and expiry on delegated workflows.
-- `POST /api/revocations` / `GET /api/revocations`: admin only; revoke a `mandate_id` immediately (blocks future checks and rechecks for that mandate and any sub-delegated children) and export an Ed25519-signed revocation snapshot.
-- `GET /api/report?days=7&limit=100&offset=0`: admin only; latest outcome per action in the interval (`match`, `mismatch`, `denied`, `inconclusive`), paginated exceptions with download-receipt and recheck actions in the dashboard.
-- `GET /api/history?action_id=...`: admin only; all signed attempts.
-- `GET /api/public-key`: admin only. Pin the independently obtained `evidence.pub`.
+## Endpoints and key lifecycle
+
+- `POST /api/checks`: submit or admin token. Bounded 3-phase crash-safe reservation (short SQLite write tx -> network/delegation evaluation outside DB lock -> fenced finalization tx under shared `RLock` + SQLite `BEGIN IMMEDIATE`). Returns `503 {"error": "active_key_revoked", ...}` if the active service signing key is revoked, persisting **zero** newly signed receipts and rolling back the uncommitted attempt cleanly.
+- `POST /api/rechecks`: admin only; up to 3 extra attempts per action (4 total), bounded atomically under concurrency. Also refuses to sign (`503 active_key_revoked`) if the active key is revoked.
+- `POST /api/revocations` / `GET /api/revocations`: admin only; revoke a `mandate_id` immediately and export a signed `agent-receipts/revocations-v2` (PQ) or `revocations-v1` (legacy) snapshot. Returns `503 active_key_revoked` if the active key is revoked.
+- `POST /api/keys/rotate`: admin only; generates a fresh PQ service key (`ML-DSA-65` default or explicit `ML-DSA-87`), marks previous active service keys `verify_only`, updates `keyring.json`, `evidence.key`, and `evidence.pub` atomically. Does not demote non-service issuer entries.
+- `POST /api/keys/revoke`: admin only; marks a PQ service `key_id` as `revoked` in `keyring.json` (rejects non-service actors with `403 cross_actor_key_mutation`). Defaults to `auto_rotate: false`, which fails closed (`503 active_key_revoked`) on all subsequent signing until an operator rotates. When `auto_rotate: true` is passed, revokes the old key, generates a fresh key (current algorithm or requested `algorithm`), updates `evidence.key`/`evidence.pub`, and activates it atomically inside the same lock acquisition.
+- `GET /api/keyring`: admin only; returns the live `agent-receipts/keyring-v1` JSON reloaded from disk.
+- `GET /api/public-key`: admin only; returns the active tagged public key, algorithm, and `key_id`. Pin `evidence.pub` or `keyring.json` independently out of band.
+- `GET /api/report?days=7&limit=100&offset=0`: admin only; latest outcome per action (`match`, `mismatch`, `denied`, `inconclusive`), including `verdict_class` and `abstention`, paginated exceptions, and signature status verified against the live keyring.
+- `GET /api/history?action_id=...`: admin only; all signed attempts for an action.
 - `GET /health`: no sensitive details.
+
+Optional tenant scoping: configure `"tenant_id"` in `config.json` and/or pass `X-Tenant-ID` / `"tenant_id"`. Cross-tenant mutations, rechecks, history reads, or `action_id`/`idempotency_key` reuse are rejected with HTTP `403`.
 
 ## Pre-execution verifiable delegation (`delegation.py`)
 
-Any workflow can set `"require_delegation": true` alongside `"trusted_issuers": {"issuer-id": "<64-hex-ed25519-pubkey>"}` in `config.json`. Callers attach `"delegation": {"actor": "...", "mandate": {...}, "chain": [...]}`. Before touching any destination endpoint, the service verifies:
+Any workflow can set `"require_delegation": true` alongside `"trusted_issuers"` (mapping issuer IDs to tagged `ML-DSA-65:<hex>` / `ML-DSA-87:<hex>` public keys or an `agent-receipts/keyring-v1` document) in `config.json`. On PQ homes, `require_pq_delegation` must be `true`; legacy Ed25519 delegation mandates are rejected. Callers attach `"delegation": {"actor": "...", "mandate": {...}, "chain": [...]}`.
 
+Before touching any destination endpoint, the service verifies:
 1. Root issuer signature against `trusted_issuers` (separate key from `evidence.key`).
 2. Subject binding (`mandate.subject == actor`), workflow scope, UTC `not_before`/`expires_at`, and local revocation list.
-3. Policy limits (`max_values`, `min_values`, `allowed_values`, `record_id_prefix`), rejecting booleans masquerading as numbers.
-4. Optional sub-delegation chains (up to depth 4) enforcing monotonic attenuation (children cannot widen workflows, expiry, or limits) and ancestor revocation.
+3. Policy limits (`max_values`, `min_values`, `allowed_values`, `record_id_prefix`), rejecting booleans, `NaN`, and `Inf`.
+4. Optional sub-delegation chains (up to depth 4) enforcing monotonic attenuation and ancestor revocation.
 
-Denied checks make zero destination network calls inside the verification service and emit a signed portable receipt (`status: "denied"`) binding the denial reasons. **Boundary:** this gates verification reads inside `selfhost.py`; it does not prevent an external agent write unless the customer wires an enforcement point in front of the agent's write tool. Neither a valid mandate nor a matching destination state alone proves full authorization or regulatory compliance: if a mandate passes while the destination disagrees, the receipt records `mismatch`.
+Denied checks make zero destination network calls and emit a signed portable receipt (`status: "denied"`, `verdict_class: "DENIED"`).
 
-The quota (`monthly_limit`, default `10000` for the `$299/month` multi-workflow pilot with onboarding and support) is local and persists after restart; a database administrator can alter the database or config. This is a usage guard, not a tamper-proof licensing system. No automatic overage charge, payment processing, or vendor usage reporting: any overage above 10,000 actions/month requires explicit pre-approval before updating config and restarting.
+## Evidence verification
 
-## Evidence and privacy
-
-Only the targeted fields are checked. Evidence includes hashes of expected and observed values, the checked workflow, source configuration hash, action ID, record-ID hash, time, outcome and Ed25519 signature. The local SQLite database retains the original submitted expected values for replay, so restrict access and back it up securely. No full remote record or authentication token is written to reports. Hashes of low-entropy values may be guessed; treat receipts as sensitive. Source records, secrets and DB stay in the configured local directory. No external transparency log is called. A customer admin with the key can rewrite history; pin/export verification keys and receipts separately for independent evidence. The signature is a record of this verifier's output, not proof the business outcome is true beyond the configured source and checks.
-
-Verify an individual receipt or signed revocation snapshot (extract `receipt` or `GET /api/revocations` JSON into its own file; note that `python -m agent_receipts verify` verifies `agent-receipts/0` JSONL files, whereas `python -m agent_receipts.selfhost verify` verifies `agent-receipts/outcome-v1` and `agent-receipts/revocations-v1` JSON files):
+Verify an individual `outcome-v2` / `revocations-v2` receipt (or legacy `v1` receipt) against an independently pinned public key or `keyring-v1`:
 
 ```sh
-python -m agent_receipts.selfhost verify evidence.json --public-key receipt-data/evidence.pub
+python -m agent_receipts.selfhost verify evidence.json --keyring receipt-data/keyring.json --kind outcome
+python -m agent_receipts.selfhost verify revocations.json --public-key receipt-data/evidence.pub --kind revocations
 ```
 
-Use the `cryptography` fast signing implementation in the release package; the SDK's pure Python fallback is not constant-time. Keep `submit.token`, `admin.token`, `evidence.key` and the SQLite volume private; do not publish them.
+For `agent-receipts/1` (ML-DSA) or legacy `agent-receipts/0` (Ed25519) JSONL session receipts, use `python -m agent_receipts verify` (passing `--allow-legacy-ed25519` explicitly for historical v0 files). Keep `submit.token`, `admin.token`, `evidence.key`, and `keys/*.key` private; do not publish them.

@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import Signer, ed25519, seal, sha256_json
 from .canon import canonical
-from .delegation import SAFE_ID, evaluate_delegation
+from .delegation import SAFE_ID, evaluate_delegation, parse_utc
 from .pqc import (
     LEGACY_ALGORITHM,
     PQ_ALGORITHMS,
@@ -56,9 +56,57 @@ INFLIGHT_WAIT_SECONDS = 8.0
 MISSING = object()
 
 
+VERDICT_CLASS_MAP = {
+    "match": "MATCH",
+    "mismatch": "MISMATCH",
+    "denied": "DENIED",
+    "inconclusive": "UNKNOWN",
+    "unknown": "UNKNOWN",
+}
+DEFAULT_REST_TIMEOUT_SECONDS = 5.0
+MAX_REST_TIMEOUT_SECONDS = 30.0
+
+
 class ServiceError(Exception):
     def __init__(self, status, code):
         self.status, self.code = status, code
+
+
+class ActiveKeyRevokedError(RuntimeError):
+    """Raised when the service refuses to sign because its active key is revoked."""
+
+    status = 503
+    code = "active_key_revoked"
+
+    def __init__(self, key_id: str | None = None, message: str | None = None):
+        self.key_id = key_id
+        detail = message or (
+            f"active signing key {key_id!r} is revoked; refusing to sign until rotated"
+            if key_id
+            else "active signing key is revoked; refusing to sign until rotated"
+        )
+        super().__init__(detail)
+
+
+def verdict_class_for_status(status: str) -> str:
+    return VERDICT_CLASS_MAP.get(status, "UNKNOWN")
+
+
+def _validate_version_value(value, *, label: str = "expected_min_version"):
+    if type(value) is int and value >= 0:
+        return ("int", value)
+    if isinstance(value, str):
+        try:
+            return ("ts", parse_utc(value))
+        except ValueError as exc:
+            raise ValueError(f"{label} string must be an ISO-8601 timestamp with timezone") from exc
+    raise ValueError(f"{label} must be a non-negative integer or ISO-8601 timestamp with timezone")
+
+
+def _is_valid_field_or_pointer(value) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    return value.startswith("/") or bool(ID.fullmatch(value))
 
 
 def now():
@@ -189,6 +237,10 @@ def validate_rest_source_config(source: dict) -> None:
         raise ValueError("non-loopback REST connectors require HTTPS")
     if "record_pointer" in source and not isinstance(source["record_pointer"], str):
         raise ValueError("record_pointer must be a string")
+    if "timeout_seconds" in source:
+        timeout = source["timeout_seconds"]
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not (0 < timeout <= MAX_REST_TIMEOUT_SECONDS):
+            raise ValueError(f"timeout_seconds must be a number in (0, {MAX_REST_TIMEOUT_SECONDS}]")
     bearer_env = source.get("bearer_env")
     if bearer_env is not None:
         if not isinstance(bearer_env, str) or not bearer_env.strip():
@@ -221,7 +273,8 @@ def read_source(home, source, record_id):
             headers["Authorization"] = "Bearer " + os.environ[source["bearer_env"]]
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         req = urllib.request.Request(url, headers=headers, method="GET")
-        with opener.open(req, timeout=5) as resp:
+        timeout = float(source.get("timeout_seconds", DEFAULT_REST_TIMEOUT_SECONDS))
+        with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(MAX_SOURCE_BYTES + 1)
         if len(raw) > MAX_SOURCE_BYTES:
             raise ValueError("response exceeds size limit")
@@ -232,27 +285,234 @@ def read_source(home, source, record_id):
     raise ValueError("unknown source kind")
 
 
-def compare(home, workflow, record_id, expected):
+def _pointer_covered_keys(workflow: dict) -> set[str]:
+    covered: set[str] = set()
+    pointers = [rule.get("pointer", "") for rule in workflow["fields"].values()]
+    for extra_key in ("version_pointer", "attempt_count_pointer"):
+        if isinstance(workflow.get(extra_key), str):
+            pointers.append(workflow[extra_key])
+    for ptr in pointers:
+        if ptr.startswith("/"):
+            head = ptr[1:].split("/", 1)[0].replace("~1", "/").replace("~0", "~")
+            if head:
+                covered.add(head)
+    ignored = workflow.get("ignored_fields") or []
+    if isinstance(ignored, list):
+        covered.update(k for k in ignored if isinstance(k, str))
+    return covered
+
+
+def _safe_digest(value):
+    try:
+        return sha256_json(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def compare(
+    home,
+    workflow,
+    record_id,
+    expected,
+    *,
+    required_fields: list[str] | None = None,
+    expected_min_version=None,
+    expected_attempt_count: int | None = None,
+):
     try:
         record = read_source(home, workflow["source"], record_id)
-    except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
+    except TimeoutError:
+        return "inconclusive", [{"reason": "source_timeout"}]
+    except urllib.error.URLError as exc:
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            return "inconclusive", [{"reason": "source_timeout"}]
+        return "inconclusive", [{"reason": "source_unavailable"}]
+    except (OSError, ValueError, KeyError, TypeError):
         return "inconclusive", [{"reason": "source_unavailable"}]
     if record is MISSING:
         return "inconclusive", [{"reason": "record_not_found"}]
     details = []
+    strict_fields = bool(workflow.get("strict_fields", False))
+
+    # 1. Reconcile all configured destination fields without short-circuiting on top-level status.
     for key, rule in sorted(workflow["fields"].items()):
         wanted = rule["equals"] if "equals" in rule else expected[key]
+        allow_null = bool(rule.get("allow_null", False)) or ("equals" in rule and rule["equals"] is None)
         actual = pointer(record, rule["pointer"])
+        reason = None
         if actual is MISSING:
-            status, actual_digest = "inconclusive", None
+            status, actual_digest, reason = "inconclusive", None, "partial_readback_missing_field"
+        elif actual is None and not allow_null and wanted is not None:
+            status, actual_digest, reason = "inconclusive", sha256_json(None), "partial_readback_null_field"
         else:
             try:
                 actual_digest = sha256_json(actual)
                 status = "match" if canonical(actual) == canonical(wanted) else "mismatch"
             except (TypeError, ValueError):
-                status, actual_digest = "inconclusive", None
-        details.append({"field": key, "status": status, "expected_sha256": sha256_json(wanted),
-                        "observed_sha256": actual_digest})
+                status, actual_digest, reason = "inconclusive", None, "observed_value_invalid"
+        item = {
+            "field": key,
+            "status": status,
+            "expected_sha256": _safe_digest(wanted),
+            "observed_sha256": actual_digest,
+        }
+        if reason is not None:
+            item["reason"] = reason
+        details.append(item)
+
+    # 2. Flag any expected field that is not configured in workflow readback (never false match).
+    for extra_key in sorted(k for k in expected if k not in workflow["fields"]):
+        details.append({
+            "field": extra_key,
+            "status": "inconclusive",
+            "reason": "unconfigured_expected_field",
+            "expected_sha256": _safe_digest(expected[extra_key]),
+            "observed_sha256": None,
+        })
+
+    # 3. Enforce required_fields completeness (workflow profile + per-request requirements).
+    req_fields: list[str] = []
+    for src in (workflow.get("required_fields") or [], required_fields or []):
+        for entry in src:
+            if entry not in req_fields:
+                req_fields.append(entry)
+    for req_field in req_fields:
+        if req_field.startswith("/"):
+            ptr = req_field
+            label = req_field
+        elif req_field in workflow["fields"]:
+            ptr = workflow["fields"][req_field]["pointer"]
+            label = req_field
+        else:
+            ptr = "/" + req_field.replace("~", "~0").replace("/", "~1")
+            label = req_field
+        actual = pointer(record, ptr)
+        if actual is MISSING:
+            details.append({
+                "field": label,
+                "status": "inconclusive",
+                "reason": "required_field_missing",
+                "expected_sha256": None,
+                "observed_sha256": None,
+            })
+        elif actual is None:
+            details.append({
+                "field": label,
+                "status": "inconclusive",
+                "reason": "required_field_null",
+                "expected_sha256": None,
+                "observed_sha256": sha256_json(None),
+            })
+
+    # 4. In strict_fields mode, abstain when authoritative record exposes unconfigured fields.
+    if strict_fields and isinstance(record, dict):
+        covered = _pointer_covered_keys(workflow)
+        for rec_key in sorted(record):
+            if rec_key not in covered:
+                details.append({
+                    "field": rec_key,
+                    "status": "inconclusive",
+                    "reason": "unconfigured_record_field",
+                    "expected_sha256": None,
+                    "observed_sha256": _safe_digest(record[rec_key]),
+                })
+
+    # 5. Version / timestamp monotonicity check (stale readback detection).
+    if expected_min_version is not None:
+        v_ptr = workflow.get("version_pointer")
+        if not isinstance(v_ptr, str) or not v_ptr:
+            details.append({
+                "field": "_version",
+                "status": "inconclusive",
+                "reason": "version_pointer_unconfigured",
+                "expected_sha256": _safe_digest(expected_min_version),
+                "observed_sha256": None,
+            })
+        else:
+            obs_ver = pointer(record, v_ptr)
+            if obs_ver is MISSING or obs_ver is None:
+                details.append({
+                    "field": "_version",
+                    "status": "inconclusive",
+                    "reason": "version_unavailable",
+                    "expected_sha256": _safe_digest(expected_min_version),
+                    "observed_sha256": None if obs_ver is MISSING else sha256_json(None),
+                })
+            else:
+                try:
+                    exp_kind, exp_val = _validate_version_value(expected_min_version, label="expected_min_version")
+                    obs_kind, obs_val = _validate_version_value(obs_ver, label="observed_version")
+                except ValueError:
+                    details.append({
+                        "field": "_version",
+                        "status": "inconclusive",
+                        "reason": "version_invalid",
+                        "expected_sha256": _safe_digest(expected_min_version),
+                        "observed_sha256": _safe_digest(obs_ver),
+                    })
+                else:
+                    if exp_kind != obs_kind:
+                        details.append({
+                            "field": "_version",
+                            "status": "inconclusive",
+                            "reason": "version_invalid",
+                            "expected_sha256": _safe_digest(expected_min_version),
+                            "observed_sha256": _safe_digest(obs_ver),
+                        })
+                    elif obs_val < exp_val:
+                        details.append({
+                            "field": "_version",
+                            "status": "inconclusive",
+                            "reason": "stale_readback",
+                            "expected_sha256": _safe_digest(expected_min_version),
+                            "observed_sha256": _safe_digest(obs_ver),
+                        })
+                    else:
+                        details.append({
+                            "field": "_version",
+                            "status": "match",
+                            "expected_sha256": _safe_digest(expected_min_version),
+                            "observed_sha256": _safe_digest(obs_ver),
+                        })
+
+    # 6. Duplicate retry / non-idempotent side-effect count reconciliation.
+    count_ptr = workflow.get("attempt_count_pointer")
+    if count_ptr is not None or expected_attempt_count is not None:
+        want_count = 1 if expected_attempt_count is None else expected_attempt_count
+        if not isinstance(count_ptr, str) or not count_ptr:
+            details.append({
+                "field": "_attempt_count",
+                "status": "inconclusive",
+                "reason": "attempt_count_unconfigured",
+                "expected_sha256": _safe_digest(want_count),
+                "observed_sha256": None,
+            })
+        else:
+            obs_count = pointer(record, count_ptr)
+            if obs_count is MISSING or type(obs_count) is not int or obs_count < 0:
+                details.append({
+                    "field": "_attempt_count",
+                    "status": "inconclusive",
+                    "reason": "attempt_count_unavailable",
+                    "expected_sha256": _safe_digest(want_count),
+                    "observed_sha256": None if obs_count is MISSING else _safe_digest(obs_count),
+                })
+            elif obs_count != want_count:
+                details.append({
+                    "field": "_attempt_count",
+                    "status": "mismatch",
+                    "reason": "duplicate_side_effect_detected" if obs_count > want_count else "attempt_count_mismatch",
+                    "expected_sha256": _safe_digest(want_count),
+                    "observed_sha256": _safe_digest(obs_count),
+                })
+            else:
+                details.append({
+                    "field": "_attempt_count",
+                    "status": "match",
+                    "expected_sha256": _safe_digest(want_count),
+                    "observed_sha256": _safe_digest(obs_count),
+                })
+
     status = "mismatch" if any(x["status"] == "mismatch" for x in details) else (
         "inconclusive" if any(x["status"] == "inconclusive" for x in details) else "match")
     return status, details
@@ -315,13 +575,16 @@ class Store:
         self.home, self.clock = Path(home).resolve(), clock
         self.lease_ttl_seconds = float(lease_ttl_seconds)
         self._inflight_lock = threading.Lock()
-        self._key_lock = threading.Lock()
+        self._key_lock = threading.RLock()
         self._inflight: dict[str, threading.Event] = {}
         cfg = load_json(self.home / "config.json")
         self.limit = cfg["monthly_limit"]
         self.workflows = cfg["workflows"]
         self.trusted_issuers = cfg.get("trusted_issuers", {})
         self.require_pq_delegation = cfg.get("require_pq_delegation", False)
+        self.tenant_id = cfg.get("tenant_id")
+        if self.tenant_id is not None and (not isinstance(self.tenant_id, str) or not SAFE_ID.fullmatch(self.tenant_id)):
+            raise ValueError("tenant_id must be a valid identifier string")
         if type(self.require_pq_delegation) is not bool:
             raise ValueError("require_pq_delegation must be boolean")
         if type(self.limit) is not int or not 1 <= self.limit <= 10_000_000:
@@ -356,6 +619,21 @@ class Store:
             for name, rule in wf["fields"].items():
                 if not ID.fullmatch(name) or not isinstance(rule, dict) or not isinstance(rule.get("pointer"), str):
                     raise ValueError("invalid field configuration")
+                if "allow_null" in rule and type(rule["allow_null"]) is not bool:
+                    raise ValueError(f"allow_null must be boolean for field {name!r} in workflow {key!r}")
+            if "required_fields" in wf:
+                rf = wf["required_fields"]
+                if not isinstance(rf, list) or not all(_is_valid_field_or_pointer(item) for item in rf):
+                    raise ValueError(f"invalid required_fields for workflow {key!r}")
+            if "ignored_fields" in wf:
+                ig = wf["ignored_fields"]
+                if not isinstance(ig, list) or not all(isinstance(item, str) and item for item in ig):
+                    raise ValueError(f"invalid ignored_fields for workflow {key!r}")
+            if "strict_fields" in wf and type(wf["strict_fields"]) is not bool:
+                raise ValueError(f"strict_fields must be boolean for workflow {key!r}")
+            for opt_ptr in ("version_pointer", "attempt_count_pointer"):
+                if opt_ptr in wf and (not isinstance(wf[opt_ptr], str) or not wf[opt_ptr].startswith("/")):
+                    raise ValueError(f"{opt_ptr} must be a JSON pointer starting with '/' in workflow {key!r}")
         self.signer = Signer.from_file(self.home / "evidence.key")
         is_pq = self.signer.algorithm in PQ_ALGORITHMS
         self.max_request_bytes = PQ_MAX_REQUEST_BYTES if is_pq else MAX_REQUEST_BYTES
@@ -395,7 +673,10 @@ class Store:
                 state TEXT NOT NULL DEFAULT 'finalized',
                 reserved_attempts INTEGER NOT NULL DEFAULT 1,
                 lease_token TEXT,
-                lease_expires TEXT
+                lease_expires TEXT,
+                tenant_id TEXT,
+                actor TEXT,
+                idempotency_key TEXT
             );
             CREATE INDEX IF NOT EXISTS actions_month ON actions(month);
             CREATE TABLE IF NOT EXISTS receipts (
@@ -429,6 +710,16 @@ class Store:
                 db.execute("ALTER TABLE actions ADD COLUMN lease_token TEXT")
             if "lease_expires" not in cols:
                 db.execute("ALTER TABLE actions ADD COLUMN lease_expires TEXT")
+            if "tenant_id" not in cols:
+                db.execute("ALTER TABLE actions ADD COLUMN tenant_id TEXT")
+            if "actor" not in cols:
+                db.execute("ALTER TABLE actions ADD COLUMN actor TEXT")
+            if "idempotency_key" not in cols:
+                db.execute("ALTER TABLE actions ADD COLUMN idempotency_key TEXT")
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS actions_idempotency_key ON actions(idempotency_key) "
+                "WHERE idempotency_key IS NOT NULL"
+            )
         try:
             os.chmod(self.db, 0o600)
         except OSError:
@@ -446,89 +737,191 @@ class Store:
         finally:
             db.close()
 
-    def rotate_key(self, *, algorithm: str = PQ_ALGORITHM, reason: str = "scheduled_rotation") -> dict:
-        """Rotate the active PQ signing key while marking the previous key `verify_only`.
+    def _reload_keyring_locked(self) -> dict | None:
+        """Reload keyring.json from disk while holding self._key_lock so cross-process changes are visible."""
+        if self.signer.algorithm in PQ_ALGORITHMS and self.keyring_path.exists():
+            self.keyring = load_keyring(self.keyring_path)
+        return self.keyring
+
+    def _assert_active_key_usable_locked(self) -> None:
+        """Fail closed if the active signing key has been revoked or removed from keyring.json."""
+        if self.signer.algorithm not in PQ_ALGORITHMS:
+            return
+        ring = self._reload_keyring_locked()
+        if ring is None:
+            raise ServiceError(503, "active_key_missing")
+        entry = ring["keys"].get(self.signer.key_id)
+        if not isinstance(entry, dict) or entry.get("actor") != "service":
+            raise ServiceError(503, "active_key_missing")
+        if entry.get("status") == "revoked":
+            raise ActiveKeyRevokedError(
+                key_id=self.signer.key_id,
+                message=f"active signing key {self.signer.key_id} is revoked; rotate before signing",
+            )
+
+    def _check_tenant(self, tenant_id: str | None) -> None:
+        if tenant_id is not None and self.tenant_id is not None and tenant_id != self.tenant_id:
+            raise ServiceError(403, "tenant_mismatch")
+
+    def _generate_and_activate_locked(self, *, algorithm: str, reason: str, ts: str, new_keys: dict) -> PQSigner:
+        new_signer = PQSigner.generate(algorithm=algorithm)
+        keys_dir = self.home / "keys"
+        keys_dir.mkdir(exist_ok=True, mode=0o700)
+        key_path = keys_dir / f"{new_signer.key_id}.key"
+        if not key_path.exists():
+            private_file(key_path, new_signer.key_file_text())
+        for kid, entry in new_keys.items():
+            if entry.get("actor") == "service" and entry.get("status") == "active":
+                entry["status"] = "verify_only"
+                entry["not_after"] = ts
+                entry["reason"] = reason
+        new_kid, new_entry = make_keyring_entry(
+            actor="service",
+            trust_key=new_signer.trust_key,
+            status="active",
+            not_before=ts,
+        )
+        new_keys[new_kid] = new_entry
+        new_ring = build_keyring(new_keys)
+        _atomic_private_write(self.keyring_path, json.dumps(new_ring, indent=2))
+        _atomic_private_write(self.home / "evidence.key", new_signer.key_file_text())
+        _atomic_private_write(self.home / "evidence.pub", new_signer.trust_key)
+        self.keyring = new_ring
+        self.signer = new_signer
+        return new_signer
+
+    def get_keyring_snapshot(self) -> dict:
+        if self.keyring is None:
+            raise ServiceError(400, "keyring_requires_pq_home")
+        with self._key_lock:
+            ring = self._reload_keyring_locked()
+            return json.loads(json.dumps(ring))
+
+    def rotate_key(
+        self,
+        *,
+        algorithm: str = PQ_ALGORITHM,
+        reason: str = "scheduled_rotation",
+        tenant_id: str | None = None,
+    ) -> dict:
+        """Rotate the active PQ signing key while marking the previous service key `verify_only`.
 
         Historical receipts signed under prior `verify_only` keys continue verifying cleanly.
+        Lock order is always `self._key_lock` -> SQLite `BEGIN IMMEDIATE`.
         """
+        self._check_tenant(tenant_id)
         if self.signer.algorithm not in PQ_ALGORITHMS:
             raise ServiceError(400, "key_rotation_requires_pq_home")
         if algorithm not in PQ_ALGORITHMS:
             raise ServiceError(400, "unsupported_algorithm")
         if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 256:
             raise ServiceError(400, "invalid_reason")
+        clean_reason = reason.strip()
         with self._key_lock:
-            new_signer = PQSigner.generate(algorithm=algorithm)
-            ts = iso_utc(self.clock())
-            old_kid = self.signer.key_id
-            keys_dir = self.home / "keys"
-            keys_dir.mkdir(exist_ok=True, mode=0o700)
-            key_path = keys_dir / f"{new_signer.key_id}.key"
-            if not key_path.exists():
-                private_file(key_path, new_signer.key_file_text())
-            new_keys = {k: dict(v) for k, v in self.keyring["keys"].items()}
-            for kid, entry in new_keys.items():
-                if entry.get("status") == "active":
-                    entry["status"] = "verify_only"
-                    entry["not_after"] = ts
-                    entry["reason"] = reason.strip()
-            new_kid, new_entry = make_keyring_entry(
-                actor="service",
-                trust_key=new_signer.trust_key,
-                status="active",
-                not_before=ts,
-            )
-            new_keys[new_kid] = new_entry
-            new_ring = build_keyring(new_keys)
-            _atomic_private_write(self.keyring_path, json.dumps(new_ring, indent=2))
-            _atomic_private_write(self.home / "evidence.key", new_signer.key_file_text())
-            _atomic_private_write(self.home / "evidence.pub", new_signer.trust_key)
-            self.keyring = new_ring
-            self.signer = new_signer
-            return {
-                "old_key_id": old_kid,
-                "new_key_id": new_kid,
-                "algorithm": new_signer.algorithm,
-                "public_key": new_signer.trust_key,
-                "rotated_at": ts,
-                "reason": reason.strip(),
-            }
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                ring = self._reload_keyring_locked()
+                ts = iso_utc(self.clock())
+                old_kid = self.signer.key_id
+                new_keys = {k: dict(v) for k, v in ring["keys"].items()}
+                new_signer = self._generate_and_activate_locked(
+                    algorithm=algorithm,
+                    reason=clean_reason,
+                    ts=ts,
+                    new_keys=new_keys,
+                )
+                return {
+                    "old_key_id": old_kid,
+                    "new_key_id": new_signer.key_id,
+                    "algorithm": new_signer.algorithm,
+                    "public_key": new_signer.trust_key,
+                    "rotated_at": ts,
+                    "reason": clean_reason,
+                }
 
-    def revoke_key(self, key_id: str, reason: str = "key_compromised") -> dict:
-        """Mark a PQ signing key as `revoked` in the service keyring."""
+    def revoke_key(
+        self,
+        key_id: str,
+        reason: str = "key_compromised",
+        *,
+        auto_rotate: bool = False,
+        algorithm: str | None = None,
+        tenant_id: str | None = None,
+    ) -> dict:
+        """Mark a PQ service signing key as `revoked` in the service keyring.
+
+        When `auto_rotate=False` (default), revoking the active key causes all subsequent
+        signing operations to fail closed with `ActiveKeyRevokedError` (HTTP 503) until
+        an operator rotates. When `auto_rotate=True`, a fresh key is generated and
+        activated atomically under the same lock acquisition.
+        """
+        self._check_tenant(tenant_id)
         if self.keyring is None:
             raise ServiceError(400, "key_revocation_requires_pq_home")
         if not is_valid_key_id(key_id):
             raise ServiceError(400, "invalid_key_id")
         if not isinstance(reason, str) or not 1 <= len(reason.strip()) <= 256:
             raise ServiceError(400, "invalid_reason")
+        if type(auto_rotate) is not bool:
+            raise ServiceError(400, "invalid_auto_rotate")
+        clean_reason = reason.strip()
+        target_alg = self.signer.algorithm if algorithm is None else algorithm
+        if target_alg not in PQ_ALGORITHMS:
+            raise ServiceError(400, "unsupported_algorithm")
         with self._key_lock:
-            if key_id not in self.keyring["keys"]:
-                raise ServiceError(404, "unknown_key_id")
-            ts = iso_utc(self.clock())
-            new_keys = {k: dict(v) for k, v in self.keyring["keys"].items()}
-            entry = new_keys[key_id]
-            already = entry.get("status") == "revoked"
-            if not already:
-                entry["status"] = "revoked"
-                entry["revoked_at"] = ts
-                entry["reason"] = reason.strip()
-                new_ring = build_keyring(new_keys)
-                _atomic_private_write(self.keyring_path, json.dumps(new_ring, indent=2))
-                self.keyring = new_ring
-            return {
-                "key_id": key_id,
-                "status": "revoked",
-                "revoked_at": entry["revoked_at"],
-                "reason": entry.get("reason"),
-                "already_revoked": already,
-            }
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                ring = self._reload_keyring_locked()
+                if key_id not in ring["keys"]:
+                    raise ServiceError(404, "unknown_key_id")
+                entry = dict(ring["keys"][key_id])
+                if entry.get("actor") != "service":
+                    raise ServiceError(403, "cross_actor_key_mutation")
+                ts = iso_utc(self.clock())
+                new_keys = {k: dict(v) for k, v in ring["keys"].items()}
+                entry = new_keys[key_id]
+                already = entry.get("status") == "revoked"
+                if not already:
+                    entry["status"] = "revoked"
+                    entry["revoked_at"] = ts
+                    entry["reason"] = clean_reason
+                has_other_active = any(
+                    e.get("actor") == "service" and e.get("status") == "active"
+                    for e in new_keys.values()
+                )
+                result = {
+                    "key_id": key_id,
+                    "status": "revoked",
+                    "revoked_at": entry["revoked_at"],
+                    "reason": entry.get("reason"),
+                    "already_revoked": already,
+                    "auto_rotated": False,
+                }
+                if auto_rotate and (key_id == self.signer.key_id or not has_other_active):
+                    new_signer = self._generate_and_activate_locked(
+                        algorithm=target_alg,
+                        reason=clean_reason,
+                        ts=ts,
+                        new_keys=new_keys,
+                    )
+                    result["auto_rotated"] = True
+                    result["new_key_id"] = new_signer.key_id
+                    result["algorithm"] = new_signer.algorithm
+                    result["public_key"] = new_signer.trust_key
+                    result["rotated_at"] = ts
+                elif not already:
+                    new_ring = build_keyring(new_keys)
+                    _atomic_private_write(self.keyring_path, json.dumps(new_ring, indent=2))
+                    self.keyring = new_ring
+                return result
 
     def verify_evidence(self, receipt: dict, *, allowed_formats=None) -> dict:
         """Verify an outcome/revocations receipt against the service keyring (or legacy pubkey)."""
         allowed = allowed_formats if allowed_formats is not None else (self.outcome_format,)
-        if self.keyring is not None:
-            pub_key, status = resolve_trust(self.keyring, actor="service", record=receipt)
+        if self.signer.algorithm in PQ_ALGORITHMS:
+            with self._key_lock:
+                ring = self._reload_keyring_locked()
+            pub_key, status = resolve_trust(ring, actor="service", record=receipt)
             if pub_key is None:
                 return {"valid": False, "code": "untrusted_key", "key_status": None}
             if status == "revoked":
@@ -565,7 +958,14 @@ class Store:
 
     def validate(self, req):
         required = {"action_id", "workflow", "record_id", "expected"}
-        optional = {"delegation"}
+        optional = {
+            "delegation",
+            "tenant_id",
+            "idempotency_key",
+            "required_fields",
+            "expected_min_version",
+            "expected_attempt_count",
+        }
         if not isinstance(req, dict) or not required.issubset(req) or not set(req).issubset(required | optional):
             raise ServiceError(400, "invalid_request")
         for key in ("action_id", "workflow", "record_id"):
@@ -573,11 +973,38 @@ class Store:
                 raise ServiceError(400, "invalid_identifier")
         if not SAFE_RECORD_ID.fullmatch(req["record_id"]):
             raise ServiceError(400, "invalid_record_identifier")
+        if "tenant_id" in req:
+            tid = req["tenant_id"]
+            if not isinstance(tid, str) or not SAFE_ID.fullmatch(tid):
+                raise ServiceError(400, "invalid_tenant_id")
+            self._check_tenant(tid)
+        if "idempotency_key" in req:
+            ikey = req["idempotency_key"]
+            if not isinstance(ikey, str) or not ID.fullmatch(ikey):
+                raise ServiceError(400, "invalid_idempotency_key")
+        if "required_fields" in req:
+            rf = req["required_fields"]
+            if not isinstance(rf, list) or not all(_is_valid_field_or_pointer(item) for item in rf):
+                raise ServiceError(400, "invalid_required_fields")
+        if "expected_min_version" in req:
+            try:
+                _validate_version_value(req["expected_min_version"], label="expected_min_version")
+            except ValueError:
+                raise ServiceError(400, "invalid_expected_min_version")
+        if "expected_attempt_count" in req:
+            eac = req["expected_attempt_count"]
+            if type(eac) is not int or eac < 0:
+                raise ServiceError(400, "invalid_expected_attempt_count")
         if req["workflow"] not in self.workflows:
             raise ServiceError(400, "unknown_workflow")
         wf = self.workflows[req["workflow"]]
+        static = {key for key, rule in wf["fields"].items() if "equals" in rule}
         dynamic = {key for key, rule in wf["fields"].items() if "equals" not in rule}
-        if not isinstance(req["expected"], dict) or set(req["expected"]) != dynamic:
+        if not isinstance(req["expected"], dict):
+            raise ServiceError(400, "expected_fields_do_not_match_workflow")
+        expected_keys = set(req["expected"])
+        # Reject missing dynamic fields or attempts to override admin-pinned static `equals` fields.
+        if not dynamic.issubset(expected_keys) or (expected_keys & static):
             raise ServiceError(400, "expected_fields_do_not_match_workflow")
         if "delegation" in req:
             del_obj = req["delegation"]
@@ -618,14 +1045,16 @@ class Store:
             return {"mandate_id": mandate_id, "revoked_at": revoked_at, "reason": reason.strip(), "already_revoked": False}
 
     def revocations_snapshot(self) -> dict:
-        with self.connect() as db:
-            rows = db.execute("SELECT mandate_id, revoked_at, reason FROM revocations ORDER BY revoked_at, mandate_id").fetchall()
-        items = [{"mandate_id": r["mandate_id"], "revoked_at": r["revoked_at"], "reason": r["reason"]} for r in rows]
         with self._key_lock:
-            return seal(
-                {"format": self.revocations_format, "as_of": iso_utc(self.clock()), "revocations": items},
-                self.signer,
-            )
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                self._assert_active_key_usable_locked()
+                rows = db.execute("SELECT mandate_id, revoked_at, reason FROM revocations ORDER BY revoked_at, mandate_id").fetchall()
+                items = [{"mandate_id": r["mandate_id"], "revoked_at": r["revoked_at"], "reason": r["reason"]} for r in rows]
+                return seal(
+                    {"format": self.revocations_format, "as_of": iso_utc(self.clock()), "revocations": items},
+                    self.signer,
+                )
 
     def _revoked_id_set(self) -> set[str]:
         with self.connect() as db:
@@ -635,141 +1064,189 @@ class Store:
         """Phase 1 (short write tx, zero network I/O): reserve new action, reclaim expired lease, or return cached receipt."""
         wf = self.validate(req)
         fingerprint = sha256_json(req)
+        req_tenant = req.get("tenant_id", self.tenant_id)
+        del_env = req.get("delegation") if isinstance(req.get("delegation"), dict) else None
+        req_actor = del_env.get("actor") if del_env and isinstance(del_env.get("actor"), str) else None
+        req_ikey = req.get("idempotency_key")
         wait_deadline = time.monotonic() + INFLIGHT_WAIT_SECONDS
 
         while True:
             ts = self.clock()
             ts_iso = iso_utc(ts)
             lease_exp = iso_utc(ts + dt.timedelta(seconds=self.lease_ttl_seconds))
-            with self.connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                row = db.execute("SELECT * FROM actions WHERE action_id=?", (req["action_id"],)).fetchone()
-                if row:
-                    if row["fingerprint"] != fingerprint:
-                        raise ServiceError(409, "action_id_conflict")
-                    previous = db.execute(
-                        "SELECT evidence FROM receipts WHERE action_id=? ORDER BY attempt DESC LIMIT 1",
-                        (req["action_id"],),
-                    ).fetchone()
-                    if previous is not None:
-                        return {
-                            "done": True,
-                            "result": {
-                                "receipt": json.loads(previous["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs),
-                                "reused": True,
-                                "usage": self.usage(db),
-                            },
-                        }
-                    if row["state"] == "finalized":
-                        raise ServiceError(500, "missing_finalized_receipt")
-                    # Initial attempt is pending (no committed receipt yet): reclaim if lease expired, else wait briefly.
-                    if not row["lease_expires"] or row["lease_expires"] <= ts_iso:
+            with self._key_lock:
+                with self.connect() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT * FROM actions WHERE action_id=?", (req["action_id"],)).fetchone()
+                    if row:
+                        if row["tenant_id"] is not None and row["tenant_id"] != req_tenant:
+                            raise ServiceError(403, "cross_tenant_action_id")
+                        if row["actor"] is not None and req_actor is not None and row["actor"] != req_actor:
+                            raise ServiceError(403, "cross_actor_action_id")
+                        if row["fingerprint"] != fingerprint:
+                            raise ServiceError(409, "action_id_conflict")
+                        previous = db.execute(
+                            "SELECT evidence FROM receipts WHERE action_id=? ORDER BY attempt DESC LIMIT 1",
+                            (req["action_id"],),
+                        ).fetchone()
+                        if previous is not None:
+                            return {
+                                "done": True,
+                                "result": {
+                                    "receipt": json.loads(previous["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs),
+                                    "reused": True,
+                                    "usage": self.usage(db),
+                                },
+                            }
+                        if row["state"] == "finalized":
+                            raise ServiceError(500, "missing_finalized_receipt")
+                        # Initial attempt is pending (no committed receipt yet): reclaim if lease expired, else wait briefly.
+                        if not row["lease_expires"] or row["lease_expires"] <= ts_iso:
+                            self._assert_active_key_usable_locked()
+                            lease_token = secrets.token_hex(16)
+                            db.execute(
+                                "UPDATE actions SET lease_token=?, lease_expires=? WHERE action_id=?",
+                                (lease_token, lease_exp, req["action_id"]),
+                            )
+                            return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
+                        should_wait = time.monotonic() < wait_deadline
+                    else:
+                        if req_ikey is not None:
+                            dup_key = db.execute(
+                                "SELECT action_id, tenant_id FROM actions WHERE idempotency_key=?",
+                                (req_ikey,),
+                            ).fetchone()
+                            if dup_key is not None:
+                                if dup_key["tenant_id"] is not None and dup_key["tenant_id"] != req_tenant:
+                                    raise ServiceError(403, "cross_tenant_idempotency_key")
+                                raise ServiceError(409, "idempotency_key_conflict")
+                        usage = self.usage(db)
+                        if usage["limit_reached"]:
+                            raise ServiceError(429, "monthly_action_limit_reached")
+                        self._assert_active_key_usable_locked()
                         lease_token = secrets.token_hex(16)
                         db.execute(
-                            "UPDATE actions SET lease_token=?, lease_expires=? WHERE action_id=?",
-                            (lease_token, lease_exp, req["action_id"]),
+                            "INSERT INTO actions (action_id, fingerprint, request, month, created, state, reserved_attempts, lease_token, lease_expires, tenant_id, actor, idempotency_key) "
+                            "VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?)",
+                            (req["action_id"], fingerprint, canonical(req).decode(), usage["month_utc"], ts_iso, lease_token, lease_exp, req_tenant, req_actor, req_ikey),
                         )
                         return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
-                    should_wait = time.monotonic() < wait_deadline
-                else:
-                    usage = self.usage(db)
-                    if usage["limit_reached"]:
-                        raise ServiceError(429, "monthly_action_limit_reached")
-                    lease_token = secrets.token_hex(16)
-                    db.execute(
-                        "INSERT INTO actions (action_id, fingerprint, request, month, created, state, reserved_attempts, lease_token, lease_expires) "
-                        "VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, ?)",
-                        (req["action_id"], fingerprint, canonical(req).decode(), usage["month_utc"], ts_iso, lease_token, lease_exp),
-                    )
-                    return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
 
             if not should_wait:
                 raise ServiceError(409, "action_in_progress")
             self._wait_inflight(req["action_id"], wait_deadline)
 
-    def _reserve_recheck(self, action_id: str):
+    def _reserve_recheck(self, action_id: str, *, tenant_id: str | None = None):
         """Phase 1 for recheck (short write tx, zero network I/O): atomically bound attempts <= MAX_ATTEMPTS."""
+        self._check_tenant(tenant_id)
         if not isinstance(action_id, str) or not ID.fullmatch(action_id):
             raise ServiceError(400, "invalid_identifier")
         ts = self.clock()
         ts_iso = iso_utc(ts)
         lease_exp = iso_utc(ts + dt.timedelta(seconds=self.lease_ttl_seconds))
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT * FROM actions WHERE action_id=?", (action_id,)).fetchone()
-            if not row:
-                raise ServiceError(404, "unknown_action")
-            req = json.loads(row["request"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
-            wf = self.validate(req)
-            if row["state"] == "pending":
-                if row["lease_expires"] and row["lease_expires"] > ts_iso:
-                    raise ServiceError(409, "action_in_progress")
-                # Recover crashed pending attempt without consuming an additional attempt slot.
+        with self._key_lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT * FROM actions WHERE action_id=?", (action_id,)).fetchone()
+                if not row:
+                    raise ServiceError(404, "unknown_action")
+                expected_tenant = tenant_id if tenant_id is not None else self.tenant_id
+                if row["tenant_id"] is not None and expected_tenant is not None and row["tenant_id"] != expected_tenant:
+                    raise ServiceError(403, "cross_tenant_action_id")
+                req = json.loads(row["request"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
+                wf = self.validate(req)
+                if row["state"] == "pending":
+                    if row["lease_expires"] and row["lease_expires"] > ts_iso:
+                        raise ServiceError(409, "action_in_progress")
+                    self._assert_active_key_usable_locked()
+                    # Recover crashed pending attempt without consuming an additional attempt slot.
+                    lease_token = secrets.token_hex(16)
+                    db.execute("UPDATE actions SET lease_token=?, lease_expires=? WHERE action_id=?",
+                               (lease_token, lease_exp, action_id))
+                    return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
+                committed = db.execute("SELECT COALESCE(max(attempt), 0) FROM receipts WHERE action_id=?", (action_id,)).fetchone()[0]
+                current_reserved = max(row["reserved_attempts"], committed)
+                if current_reserved >= MAX_ATTEMPTS:
+                    raise ServiceError(429, "recheck_limit_reached")
+                self._assert_active_key_usable_locked()
                 lease_token = secrets.token_hex(16)
-                db.execute("UPDATE actions SET lease_token=?, lease_expires=? WHERE action_id=?",
-                           (lease_token, lease_exp, action_id))
+                db.execute(
+                    "UPDATE actions SET state='pending', reserved_attempts=?, lease_token=?, lease_expires=? WHERE action_id=?",
+                    (current_reserved + 1, lease_token, lease_exp, action_id),
+                )
                 return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
-            committed = db.execute("SELECT COALESCE(max(attempt), 0) FROM receipts WHERE action_id=?", (action_id,)).fetchone()[0]
-            current_reserved = max(row["reserved_attempts"], committed)
-            if current_reserved >= MAX_ATTEMPTS:
-                raise ServiceError(429, "recheck_limit_reached")
-            lease_token = secrets.token_hex(16)
-            db.execute(
-                "UPDATE actions SET state='pending', reserved_attempts=?, lease_token=?, lease_expires=? WHERE action_id=?",
-                (current_reserved + 1, lease_token, lease_exp, action_id),
-            )
-            return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
 
     def _finalize(self, req: dict, wf: dict, lease_token: str, status: str, details: list, auth_evidence: dict | None):
-        """Phase 3 (short write tx): verify fencing lease_token, seal receipt, commit atomically."""
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT state, lease_token FROM actions WHERE action_id=?", (req["action_id"],)).fetchone()
-            if not row or row["state"] != "pending" or row["lease_token"] != lease_token:
-                raise ServiceError(409, "reservation_superseded")
-            prev = db.execute(
-                "SELECT attempt, evidence FROM receipts WHERE action_id=? ORDER BY attempt DESC LIMIT 1",
-                (req["action_id"],),
-            ).fetchone()
-            attempt = (prev["attempt"] if prev else 0) + 1
-            prev_obj = (
-                json.loads(prev["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
-                if prev else None
-            )
-            payload = {
-                "format": self.outcome_format,
-                "action_id": req["action_id"],
-                "workflow": req["workflow"],
-                "record_id_sha256": sha256_json(req["record_id"]),
-                "request_sha256": sha256_json(req),
-                "workflow_sha256": sha256_json(wf),
-                "attempt": attempt,
-                "previous_receipt_sha256": sha256_json(prev_obj) if prev_obj is not None else None,
-                "checked_at": iso_utc(self.clock()),
-                "status": status,
-                "checks": details,
-            }
-            if auth_evidence is not None:
-                payload["authorization"] = auth_evidence
-            with self._key_lock:
-                receipt = seal(payload, self.signer)
-            db.execute(
-                "INSERT INTO receipts VALUES (?, ?, ?, ?, ?)",
-                (req["action_id"], attempt, receipt["checked_at"], status, canonical(receipt).decode()),
-            )
-            db.execute(
-                "UPDATE actions SET state='finalized', reserved_attempts=?, lease_token=NULL, lease_expires=NULL WHERE action_id=?",
-                (attempt, req["action_id"]),
-            )
-            return {"receipt": receipt, "reused": False, "usage": self.usage(db)}
+        """Phase 3 (short write tx): verify fencing lease_token and active key status, seal receipt, commit atomically.
 
-    def run(self, req=None, recheck=None, _before_finalize=None):
+        Lock order is always `self._key_lock` -> SQLite `BEGIN IMMEDIATE`.
+        If the active signing key is revoked, rolls back reservation cleanly so ZERO receipts are persisted.
+        """
+        v_class = verdict_class_for_status(status)
+        with self._key_lock:
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT state, lease_token FROM actions WHERE action_id=?", (req["action_id"],)).fetchone()
+                if not row or row["state"] != "pending" or row["lease_token"] != lease_token:
+                    raise ServiceError(409, "reservation_superseded")
+                prev = db.execute(
+                    "SELECT attempt, evidence FROM receipts WHERE action_id=? ORDER BY attempt DESC LIMIT 1",
+                    (req["action_id"],),
+                ).fetchone()
+                try:
+                    self._assert_active_key_usable_locked()
+                except ActiveKeyRevokedError:
+                    if prev is None:
+                        db.execute("DELETE FROM actions WHERE action_id=? AND lease_token=?", (req["action_id"], lease_token))
+                    else:
+                        db.execute(
+                            "UPDATE actions SET state='finalized', reserved_attempts=?, lease_token=NULL, lease_expires=NULL "
+                            "WHERE action_id=? AND lease_token=?",
+                            (prev["attempt"], req["action_id"], lease_token),
+                        )
+                    # Commit cleanup explicitly before re-raising so `with self.connect()` does not roll it back.
+                    db.commit()
+                    raise
+                attempt = (prev["attempt"] if prev else 0) + 1
+                prev_obj = (
+                    json.loads(prev["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
+                    if prev else None
+                )
+                payload = {
+                    "format": self.outcome_format,
+                    "action_id": req["action_id"],
+                    "workflow": req["workflow"],
+                    "record_id_sha256": sha256_json(req["record_id"]),
+                    "request_sha256": sha256_json(req),
+                    "workflow_sha256": sha256_json(wf),
+                    "attempt": attempt,
+                    "previous_receipt_sha256": sha256_json(prev_obj) if prev_obj is not None else None,
+                    "checked_at": iso_utc(self.clock()),
+                    "status": status,
+                    "verdict_class": v_class,
+                    "abstention": v_class == "UNKNOWN",
+                    "checks": details,
+                }
+                if auth_evidence is not None:
+                    payload["authorization"] = auth_evidence
+                receipt = seal(payload, self.signer)
+                db.execute(
+                    "INSERT INTO receipts VALUES (?, ?, ?, ?, ?)",
+                    (req["action_id"], attempt, receipt["checked_at"], status, canonical(receipt).decode()),
+                )
+                db.execute(
+                    "UPDATE actions SET state='finalized', reserved_attempts=?, lease_token=NULL, lease_expires=NULL WHERE action_id=?",
+                    (attempt, req["action_id"]),
+                )
+                return {"receipt": receipt, "reused": False, "usage": self.usage(db)}
+
+    def run(self, req=None, recheck=None, _before_finalize=None, *, tenant_id: str | None = None):
         """Bounded, crash-safe 3-phase execution:
         1. Reserve/check quota in SQLite (short write tx, zero network I/O).
         2. Evaluate pre-execution delegation gate and (if allowed) reconcile destination state outside any DB lock.
-        3. Finalize and sign portable evidence in SQLite guarded by fencing lease_token.
+        3. Finalize and sign portable evidence in SQLite guarded by fencing lease_token and active-key revocation check.
         """
-        reserved = self._reserve_recheck(recheck) if recheck is not None else self._reserve_check(req)
+        reserved = self._reserve_recheck(recheck, tenant_id=tenant_id) if recheck is not None else self._reserve_check(req)
         if reserved["done"]:
             return reserved["result"]
 
@@ -800,12 +1277,22 @@ class Store:
             if auth_evidence is not None and auth_evidence["decision"] != "authorized":
                 status, details = "denied", [{"reason": "authorization_denied", "codes": auth_evidence["reasons"]}]
             else:
-                status, details = compare(self.home, wf, active_req["record_id"], active_req["expected"])
+                status, details = compare(
+                    self.home,
+                    wf,
+                    active_req["record_id"],
+                    active_req["expected"],
+                    required_fields=active_req.get("required_fields"),
+                    expected_min_version=active_req.get("expected_min_version"),
+                    expected_attempt_count=active_req.get("expected_attempt_count"),
+                )
 
             if _before_finalize is not None:
                 _before_finalize(active_req["action_id"], lease_token)
 
             return self._finalize(active_req, wf, lease_token, status, details, auth_evidence)
+        except ActiveKeyRevokedError:
+            raise
         finally:
             self._release_inflight(active_req["action_id"], ev)
 
@@ -824,10 +1311,13 @@ class Store:
                                   (cutoff, limit, offset)):
                 receipt = json.loads(row["evidence"], parse_constant=_reject_json_constant, object_pairs_hook=_unique_pairs)
                 ver = self.verify_evidence(receipt, allowed_formats=(self.outcome_format,))
+                v_class = receipt.get("verdict_class") or verdict_class_for_status(row["status"])
                 item = {
                     "action_id": row["action_id"],
                     "checked_at": row["created"],
                     "status": row["status"],
+                    "verdict_class": v_class,
+                    "abstention": bool(receipt.get("abstention", v_class == "UNKNOWN")),
                     "workflow": receipt["workflow"],
                     "checks": receipt["checks"],
                     "signature_valid": ver["valid"],
@@ -847,8 +1337,12 @@ class Store:
                     "exceptions": exceptions, "total_exceptions": total_exc,
                     "offset": offset, "limit": limit}
 
-    def history(self, action_id):
+    def history(self, action_id, *, tenant_id: str | None = None):
+        self._check_tenant(tenant_id)
         with self.connect() as db:
+            act = db.execute("SELECT tenant_id FROM actions WHERE action_id=?", (action_id,)).fetchone()
+            if act is not None and act["tenant_id"] is not None and tenant_id is not None and act["tenant_id"] != tenant_id:
+                raise ServiceError(403, "cross_tenant_action_id")
             rows = db.execute("SELECT evidence FROM receipts WHERE action_id=? ORDER BY attempt", (action_id,)).fetchall()
             if not rows:
                 raise ServiceError(404, "unknown_action")
@@ -867,6 +1361,22 @@ def create_app(home=None, clock=now):
     async def handle_error(request, exc):
         return JSONResponse({"error": exc.code}, status_code=exc.status)
 
+    @app.exception_handler(ActiveKeyRevokedError)
+    async def handle_active_key_revoked(request, exc):
+        return JSONResponse(
+            {"error": exc.code, "key_id": exc.key_id, "detail": str(exc)},
+            status_code=exc.status,
+        )
+
+    def tenant_from_header(request) -> str | None:
+        raw = request.headers.get("x-tenant-id")
+        if raw is None or raw == "":
+            return None
+        if not SAFE_ID.fullmatch(raw):
+            raise ServiceError(400, "invalid_tenant_id")
+        store._check_tenant(raw)
+        return raw
+
     def auth(request, admin=False):
         raw = request.headers.get("authorization", "")
         token = raw[7:] if raw.startswith("Bearer ") else ""
@@ -875,6 +1385,7 @@ def create_app(home=None, clock=now):
             ok |= hmac.compare_digest(token.encode(), store.submit_token.encode())
         if not ok:
             raise ServiceError(401, "unauthorized")
+        return tenant_from_header(request)
 
     async def parse(request):
         data = bytearray()
@@ -894,18 +1405,25 @@ def create_app(home=None, clock=now):
     @app.post("/api/checks")
     async def check(request: Request):
         from starlette.concurrency import run_in_threadpool
-        auth(request)
+        hdr_tenant = auth(request)
         req = await parse(request)
+        if hdr_tenant is not None and isinstance(req, dict):
+            if "tenant_id" in req and req["tenant_id"] != hdr_tenant:
+                raise ServiceError(403, "tenant_mismatch")
+            req.setdefault("tenant_id", hdr_tenant)
         return await run_in_threadpool(store.run, req)
 
     @app.post("/api/rechecks")
     async def recheck(request: Request):
         from starlette.concurrency import run_in_threadpool
-        auth(request, admin=True)
+        hdr_tenant = auth(request, admin=True)
         req = await parse(request)
-        if not isinstance(req, dict) or set(req) != {"action_id"}:
+        if not isinstance(req, dict) or "action_id" not in req or not set(req).issubset({"action_id", "tenant_id"}):
             raise ServiceError(400, "invalid_request")
-        return await run_in_threadpool(store.run, recheck=req["action_id"])
+        tid = req.get("tenant_id", hdr_tenant)
+        if hdr_tenant is not None and tid != hdr_tenant:
+            raise ServiceError(403, "tenant_mismatch")
+        return await run_in_threadpool(store.run, recheck=req["action_id"], tenant_id=tid)
 
     @app.post("/api/revocations")
     async def revoke(request: Request):
@@ -929,48 +1447,57 @@ def create_app(home=None, clock=now):
 
     @app.get("/api/history")
     def history(request: Request, action_id: str):
-        auth(request, admin=True)
-        return {"receipts": store.history(action_id)}
+        hdr_tenant = auth(request, admin=True)
+        return {"receipts": store.history(action_id, tenant_id=hdr_tenant)}
 
     @app.get("/api/public-key")
     def key(request: Request):
         auth(request, admin=True)
-        out = {"public_key": store.signer.trust_key, "algorithm": store.signer.algorithm}
-        if store.signer.key_id:
-            out["key_id"] = store.signer.key_id
-        return out
+        with store._key_lock:
+            out = {"public_key": store.signer.trust_key, "algorithm": store.signer.algorithm}
+            if store.signer.key_id:
+                out["key_id"] = store.signer.key_id
+            return out
 
     @app.get("/api/keyring")
     def keyring(request: Request):
         auth(request, admin=True)
-        if store.keyring is None:
-            raise ServiceError(400, "keyring_requires_pq_home")
-        return store.keyring
+        return store.get_keyring_snapshot()
 
     @app.post("/api/keys/rotate")
     async def rotate(request: Request):
         from starlette.concurrency import run_in_threadpool
-        auth(request, admin=True)
+        hdr_tenant = auth(request, admin=True)
         req = await parse(request)
-        if not isinstance(req, dict) or not set(req).issubset({"algorithm", "reason"}):
+        if not isinstance(req, dict) or not set(req).issubset({"algorithm", "reason", "tenant_id"}):
             raise ServiceError(400, "invalid_request")
+        tid = req.get("tenant_id", hdr_tenant)
+        if hdr_tenant is not None and tid != hdr_tenant:
+            raise ServiceError(403, "tenant_mismatch")
         return await run_in_threadpool(
             store.rotate_key,
             algorithm=req.get("algorithm", PQ_ALGORITHM),
             reason=req.get("reason", "scheduled_rotation"),
+            tenant_id=tid,
         )
 
     @app.post("/api/keys/revoke")
     async def revoke_key_route(request: Request):
         from starlette.concurrency import run_in_threadpool
-        auth(request, admin=True)
+        hdr_tenant = auth(request, admin=True)
         req = await parse(request)
-        if not isinstance(req, dict) or "key_id" not in req or not set(req).issubset({"key_id", "reason"}):
+        if not isinstance(req, dict) or "key_id" not in req or not set(req).issubset({"key_id", "reason", "auto_rotate", "algorithm", "tenant_id"}):
             raise ServiceError(400, "invalid_request")
+        tid = req.get("tenant_id", hdr_tenant)
+        if hdr_tenant is not None and tid != hdr_tenant:
+            raise ServiceError(403, "tenant_mismatch")
         return await run_in_threadpool(
             store.revoke_key,
             req["key_id"],
             req.get("reason", "key_compromised"),
+            auto_rotate=req.get("auto_rotate", False),
+            algorithm=req.get("algorithm"),
+            tenant_id=tid,
         )
 
     @app.get("/", response_class=HTMLResponse)

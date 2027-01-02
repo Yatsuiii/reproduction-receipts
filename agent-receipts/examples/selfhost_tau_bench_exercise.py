@@ -234,6 +234,7 @@ def main():
 
         cfg = {
             "monthly_limit": 5000,
+            "require_pq_delegation": issuer_signer.algorithm in ("ML-DSA-65", "ML-DSA-87"),
             "trusted_issuers": {"retail-ops@bench.test": issuer_signer.trust_key},
             "workflows": {
                 "tau_order_reconcile": {
@@ -264,6 +265,8 @@ def main():
         }
         (home / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
         store = Store(home, clock=lambda: fixed_now)
+        signer_alg = store.signer.algorithm
+        issuer_alg = issuer_signer.algorithm
 
         run_verdicts = collections.Counter()
         receipt_verdicts = collections.Counter()
@@ -411,12 +414,12 @@ def main():
         f"- **Per-receipt verdicts:** `{dict(receipt_verdicts)}`.",
         f"- **Per-run aggregate verdicts (all touched orders + users match):** `{dict(run_verdicts)}`.",
         f"- **Agreement with full-DB equality (`ref_db == obs_db`):** `{agreement_with_full_db} / {n_comp}` (`{len(disagreements)}` disagreements).",
-        f"- **Ed25519 signature verification across all `{total_receipts}` receipts:** `{'100% VALID' if all_sigs_valid else 'FAILED'}`.",
+        f"- **{signer_alg} signature verification across all `{total_receipts}` receipts:** `{'100% VALID' if all_sigs_valid else 'FAILED'}`.",
         f"- **Report endpoint check (`store.report()`):** `usage.used = {report_obj['usage']['used']}`, `total_exceptions = {report_obj['total_exceptions']}`.",
         "",
         "## 3. Pre-Execution Delegation Gate on Real Wrong-Order Failures",
         "",
-        "Each case below mints an Ed25519 delegation mandate scoped to the user's intended order (`record_id_prefix`) and tests what happens when the agent attempts to mutate the wrong order recorded in the real GPT-4o trajectory:",
+        f"Each case below mints an {issuer_alg} delegation mandate scoped to the user's intended order (`record_id_prefix`) and tests what happens when the agent attempts to mutate the wrong order recorded in the real GPT-4o trajectory:",
         "",
         "| Task / Trial | Intended Order | Order Agent Touched | Pre-Execution Decision | Signed Reason | Offline Verify |",
         "|---|---|---|---|---|---|",
