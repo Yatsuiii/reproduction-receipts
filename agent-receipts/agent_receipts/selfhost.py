@@ -526,8 +526,8 @@ def compare(
                     elif obs_val < exp_val:
                         details.append({
                             "field": "_version",
-                            "status": "inconclusive",
-                            "reason": "stale_readback",
+                            "status": "mismatch",
+                            "reason": "version_regression",
                             "expected_sha256": _safe_digest(expected_min_version),
                             "observed_sha256": _safe_digest(obs_ver),
                         })

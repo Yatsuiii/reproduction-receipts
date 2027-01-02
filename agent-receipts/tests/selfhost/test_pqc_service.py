@@ -412,13 +412,14 @@ class PQServiceTests(unittest.TestCase):
         self.assertEqual(null_rec["verdict_class"], "UNKNOWN")
         self.assertTrue(any(c.get("reason") == "partial_readback_null_field" for c in null_rec["checks"]))
 
-        # Stale readback (version 1 < expected_min_version 2) abstains UNKNOWN
+        # Version regression (version 1 < expected_min_version 2) reports hard mismatch
         stale_rec = s.run({
             "action_id": "op-stale", "workflow": "order_strict", "record_id": "ord-stale",
             "expected": {"amount_cents": 1500}, "expected_min_version": 2,
         })["receipt"]
-        self.assertEqual(stale_rec["verdict_class"], "UNKNOWN")
-        self.assertTrue(any(c.get("reason") == "stale_readback" for c in stale_rec["checks"]))
+        self.assertEqual(stale_rec["status"], "mismatch")
+        self.assertEqual(stale_rec["verdict_class"], "MISMATCH")
+        self.assertTrue(any(c.get("reason") == "version_regression" for c in stale_rec["checks"]))
 
         # Duplicate non-idempotent side effect (attempt_count 2 != 1) reports mismatch
         dup_rec = s.run({
@@ -554,6 +555,39 @@ class PQServiceTests(unittest.TestCase):
             self.assertEqual(r_err["verdict_class"], "UNKNOWN")
             self.assertEqual(r_err["checks"][0]["reason"], expected_reason)
             self.assertEqual(r_err["checks"][0]["http_status"], http_code)
+
+    def test_evaluate_retry_policy_hard_veto_dominates(self):
+        from agent_receipts.delegation import evaluate_retry_policy
+
+        vetoed = evaluate_retry_policy(
+            [
+                {"retry": True, "reason": "transient_timeout"},
+                {"retry": False, "hard_veto": True, "reason": "non_idempotent_charge_committed"},
+            ],
+            fallback_retry=True,
+            mode="any",
+        )
+        self.assertFalse(vetoed["allow_retry"])
+        self.assertTrue(vetoed["hard_veto"])
+        self.assertEqual(vetoed["code"], "RETRY_HARD_VETO")
+        self.assertIn("non_idempotent_charge_committed", vetoed["reasons"])
+
+        allowed = evaluate_retry_policy(
+            [{"retry": True, "reason": "rate_limit"}, {"retry": False, "reason": "other"}],
+            fallback_retry=False,
+            mode="any",
+        )
+        self.assertTrue(allowed["allow_retry"])
+        self.assertFalse(allowed["hard_veto"])
+        self.assertEqual(allowed["code"], "RETRY_ALLOWED")
+
+        denied_all = evaluate_retry_policy(
+            [{"retry": True}, {"retry": False}],
+            fallback_retry=True,
+            mode="all",
+        )
+        self.assertFalse(denied_all["allow_retry"])
+        self.assertEqual(denied_all["code"], "RETRY_DENIED")
 
 
 if __name__ == "__main__":

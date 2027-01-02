@@ -380,3 +380,31 @@ def evaluate_delegation(
     base["reasons"] = deduped
     base["decision"] = "authorized" if not deduped else "denied"
     return base
+
+
+def evaluate_retry_policy(checks: list[dict], *, fallback_retry: bool = False, mode: str = "any") -> dict:
+    """Evaluate a composed retry policy while preserving hard_veto dominance.
+
+    Even when composed with OR/any or fallback_retry=True, any participating check
+    with hard_veto=True unconditionally blocks retry (e.g. non-idempotent charge committed).
+    """
+    if not isinstance(checks, list) or not all(isinstance(c, dict) for c in checks):
+        return {"allow_retry": False, "code": "INVALID_RETRY_POLICY", "reasons": ["checks must be a list of dicts"]}
+    vetoes = [
+        str(c.get("reason") or "hard_veto")
+        for c in checks
+        if c.get("hard_veto") is True
+    ]
+    if vetoes:
+        return {"allow_retry": False, "code": "RETRY_HARD_VETO", "hard_veto": True, "reasons": vetoes}
+    flags = [bool(c.get("retry", False)) for c in checks]
+    if mode == "all":
+        allowed = all(flags) if flags else bool(fallback_retry)
+    else:
+        allowed = any(flags) or bool(fallback_retry)
+    return {
+        "allow_retry": allowed,
+        "code": "RETRY_ALLOWED" if allowed else "RETRY_DENIED",
+        "hard_veto": False,
+        "reasons": [] if allowed else ["no_policy_authorized_retry"],
+    }
