@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -14,7 +13,7 @@ from agent_receipts import Signer, verify  # noqa: E402
 from agent_receipts import callcheck as cc  # noqa: E402
 from agent_receipts.__main__ import main  # noqa: E402
 
-TZ = ZoneInfo("Australia/Brisbane")
+TZ = cc.resolve_tz("Australia/Brisbane")
 
 # Wording the phrases were not made for. PROMISES: 6 of 15 were caught before the phrases were widened to cover them.
 # UNSEEN was written after that and the phrases were left alone: 4 of 12 read as promises. That is why a call where the agent

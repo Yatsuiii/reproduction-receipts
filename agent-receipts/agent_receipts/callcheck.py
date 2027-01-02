@@ -11,9 +11,40 @@ import csv
 import json
 import re
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+# Fixed-offset non-DST fallback used only when the host lacks OS tzdata (e.g. Windows without the tzdata wheel).
+# DST-observing zones MUST NOT be approximated here; install `tzdata` for full IANA support.
+_FIXED_OFFSET_TZ_FALLBACK = {
+    "UTC": timezone.utc,
+    "ETC/UTC": timezone.utc,
+    "AUSTRALIA/BRISBANE": timezone(timedelta(hours=10), name="Australia/Brisbane"),
+    "ASIA/KOLKATA": timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata"),
+    "ASIA/TOKYO": timezone(timedelta(hours=9), name="Asia/Tokyo"),
+    "ASIA/SINGAPORE": timezone(timedelta(hours=8), name="Asia/Singapore"),
+}
+
+
+def resolve_tz(name: str):
+    """Resolve an IANA timezone name reproducibly across Linux/macOS and Windows.
+
+    Falls back to exact fixed-offset `datetime.timezone` only for non-DST zones when the
+    OS lacks `tzdata`. Rejects bogus zone names and DST zones without `tzdata` explicitly.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise BadInput("timezone name must be a non-empty string")
+    clean = name.strip()
+    try:
+        return ZoneInfo(clean)
+    except ZoneInfoNotFoundError as exc:
+        fb = _FIXED_OFFSET_TZ_FALLBACK.get(clean.upper())
+        if fb is not None:
+            return fb
+        raise BadInput(
+            f"unknown or unavailable timezone {clean!r}; on Windows install tzdata (`pip install tzdata`) for DST zones"
+        ) from exc
 
 MISMATCH = ("missing", "wrong_time", "duplicate", "booked_after_error", "transfer_not_made", "no_row")
 MEANING = {

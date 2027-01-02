@@ -309,6 +309,59 @@ def _safe_digest(value):
         return None
 
 
+_ALLOWED_FIELD_TYPES = frozenset(("str", "int", "float", "bool", "list", "dict", "non_empty"))
+
+
+def _matches_field_type(value, expected_type: str) -> bool:
+    if expected_type == "str":
+        return isinstance(value, str)
+    if expected_type == "non_empty":
+        return isinstance(value, str) and bool(value.strip())
+    if expected_type == "int":
+        return type(value) is int
+    if expected_type == "float":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "bool":
+        return type(value) is bool
+    if expected_type == "list":
+        return isinstance(value, list)
+    if expected_type == "dict":
+        return isinstance(value, dict)
+    return False
+
+
+def _normalize_artifacts(raw) -> dict[str, str | None] | None:
+    if isinstance(raw, dict):
+        out: dict[str, str | None] = {}
+        for k, v in raw.items():
+            if not isinstance(k, str) or not k:
+                return None
+            if v is None:
+                out[k] = None
+            elif isinstance(v, str):
+                out[k] = v.lower()
+            elif isinstance(v, dict) and (v.get("sha256") is None or isinstance(v.get("sha256"), str)):
+                out[k] = v.get("sha256").lower() if isinstance(v.get("sha256"), str) else None
+            else:
+                return None
+        return out
+    if isinstance(raw, list):
+        out = {}
+        for item in raw:
+            if isinstance(item, str) and item:
+                out[item] = None
+            elif isinstance(item, dict):
+                name = item.get("name") or item.get("path")
+                digest = item.get("sha256")
+                if not isinstance(name, str) or not name or (digest is not None and not isinstance(digest, str)):
+                    return None
+                out[name] = digest.lower() if isinstance(digest, str) else None
+            else:
+                return None
+        return out
+    return None
+
+
 def compare(
     home,
     workflow,
@@ -318,11 +371,22 @@ def compare(
     required_fields: list[str] | None = None,
     expected_min_version=None,
     expected_attempt_count: int | None = None,
+    claimed_args: dict | None = None,
+    expected_artifacts=None,
 ):
     try:
         record = read_source(home, workflow["source"], record_id)
     except TimeoutError:
         return "inconclusive", [{"reason": "source_timeout"}]
+    except urllib.error.HTTPError as exc:
+        code = getattr(exc, "code", None)
+        if code == 429:
+            return "inconclusive", [{"reason": "upstream_rate_limited", "http_status": 429}]
+        if code in (502, 503, 504):
+            return "inconclusive", [{"reason": "upstream_transient_5xx", "http_status": code}]
+        if code in (401, 403):
+            return "inconclusive", [{"reason": "source_auth_error", "http_status": code}]
+        return "inconclusive", [{"reason": "source_unavailable", "http_status": code}]
     except urllib.error.URLError as exc:
         if isinstance(getattr(exc, "reason", None), TimeoutError):
             return "inconclusive", [{"reason": "source_timeout"}]
@@ -513,6 +577,123 @@ def compare(
                     "observed_sha256": _safe_digest(obs_count),
                 })
 
+    # 7. Uniform field_types enforcement across workflows (rejects wrong types, e.g. stringified int or empty required string).
+    field_types = workflow.get("field_types")
+    if isinstance(field_types, dict):
+        for fname, ftype in sorted(field_types.items()):
+            if fname.startswith("/"):
+                ptr = fname
+            elif fname in workflow["fields"]:
+                ptr = workflow["fields"][fname]["pointer"]
+            else:
+                ptr = "/" + fname.replace("~", "~0").replace("/", "~1")
+            obs_val = pointer(record, ptr)
+            if obs_val is MISSING:
+                continue
+            if not _matches_field_type(obs_val, ftype):
+                details.append({
+                    "field": fname,
+                    "status": "mismatch",
+                    "reason": "schema_type_mismatch",
+                    "expected_type": ftype,
+                    "expected_sha256": _safe_digest(ftype),
+                    "observed_sha256": _safe_digest(obs_val),
+                })
+
+    # 8. Intent-vs-execution claimed_args divergence detection.
+    if claimed_args is not None:
+        args_ptr = workflow.get("args_pointer")
+        if not isinstance(args_ptr, str) or not args_ptr:
+            details.append({
+                "field": "_claimed_args",
+                "status": "inconclusive",
+                "reason": "args_evidence_missing",
+                "expected_sha256": _safe_digest(claimed_args),
+                "observed_sha256": None,
+            })
+        else:
+            obs_args = pointer(record, args_ptr)
+            if obs_args is MISSING or not isinstance(obs_args, dict):
+                details.append({
+                    "field": "_claimed_args",
+                    "status": "inconclusive",
+                    "reason": "args_evidence_missing",
+                    "expected_sha256": _safe_digest(claimed_args),
+                    "observed_sha256": None if obs_args is MISSING else _safe_digest(obs_args),
+                })
+            elif canonical(obs_args) != canonical(claimed_args):
+                details.append({
+                    "field": "_claimed_args",
+                    "status": "mismatch",
+                    "reason": "args_divergence",
+                    "expected_sha256": _safe_digest(claimed_args),
+                    "observed_sha256": _safe_digest(obs_args),
+                })
+            else:
+                details.append({
+                    "field": "_claimed_args",
+                    "status": "match",
+                    "expected_sha256": _safe_digest(claimed_args),
+                    "observed_sha256": _safe_digest(obs_args),
+                })
+
+    # 9. Expected artifact manifest / digest verification.
+    if expected_artifacts is not None:
+        exp_map = _normalize_artifacts(expected_artifacts)
+        art_ptr = workflow.get("artifacts_pointer")
+        if exp_map is None:
+            details.append({
+                "field": "_artifacts",
+                "status": "inconclusive",
+                "reason": "artifact_evidence_missing",
+                "expected_sha256": _safe_digest(expected_artifacts),
+                "observed_sha256": None,
+            })
+        elif not isinstance(art_ptr, str) or not art_ptr:
+            details.append({
+                "field": "_artifacts",
+                "status": "inconclusive",
+                "reason": "artifact_evidence_missing",
+                "expected_sha256": _safe_digest(exp_map),
+                "observed_sha256": None,
+            })
+        else:
+            obs_raw = pointer(record, art_ptr)
+            obs_map = _normalize_artifacts(obs_raw) if obs_raw is not MISSING else None
+            if obs_map is None:
+                details.append({
+                    "field": "_artifacts",
+                    "status": "inconclusive",
+                    "reason": "artifact_evidence_missing",
+                    "expected_sha256": _safe_digest(exp_map),
+                    "observed_sha256": None,
+                })
+            else:
+                for art_name, exp_sha in sorted(exp_map.items()):
+                    if art_name not in obs_map:
+                        details.append({
+                            "field": f"_artifact:{art_name}",
+                            "status": "mismatch",
+                            "reason": "artifact_missing",
+                            "expected_sha256": exp_sha,
+                            "observed_sha256": None,
+                        })
+                    elif exp_sha is not None and obs_map[art_name] != exp_sha:
+                        details.append({
+                            "field": f"_artifact:{art_name}",
+                            "status": "mismatch",
+                            "reason": "artifact_digest_mismatch",
+                            "expected_sha256": exp_sha,
+                            "observed_sha256": obs_map[art_name],
+                        })
+                    else:
+                        details.append({
+                            "field": f"_artifact:{art_name}",
+                            "status": "match",
+                            "expected_sha256": exp_sha,
+                            "observed_sha256": obs_map[art_name],
+                        })
+
     status = "mismatch" if any(x["status"] == "mismatch" for x in details) else (
         "inconclusive" if any(x["status"] == "inconclusive" for x in details) else "match")
     return status, details
@@ -631,9 +812,16 @@ class Store:
                     raise ValueError(f"invalid ignored_fields for workflow {key!r}")
             if "strict_fields" in wf and type(wf["strict_fields"]) is not bool:
                 raise ValueError(f"strict_fields must be boolean for workflow {key!r}")
-            for opt_ptr in ("version_pointer", "attempt_count_pointer"):
+            for opt_ptr in ("version_pointer", "attempt_count_pointer", "args_pointer", "artifacts_pointer"):
                 if opt_ptr in wf and (not isinstance(wf[opt_ptr], str) or not wf[opt_ptr].startswith("/")):
                     raise ValueError(f"{opt_ptr} must be a JSON pointer starting with '/' in workflow {key!r}")
+            if "field_types" in wf:
+                ft = wf["field_types"]
+                if not isinstance(ft, dict) or not all(
+                    _is_valid_field_or_pointer(fn) and isinstance(ftype, str) and ftype in _ALLOWED_FIELD_TYPES
+                    for fn, ftype in ft.items()
+                ):
+                    raise ValueError(f"invalid field_types in workflow {key!r}")
         self.signer = Signer.from_file(self.home / "evidence.key")
         is_pq = self.signer.algorithm in PQ_ALGORITHMS
         self.max_request_bytes = PQ_MAX_REQUEST_BYTES if is_pq else MAX_REQUEST_BYTES
@@ -676,7 +864,10 @@ class Store:
                 lease_expires TEXT,
                 tenant_id TEXT,
                 actor TEXT,
-                idempotency_key TEXT
+                idempotency_key TEXT,
+                call_id TEXT,
+                causal_parent_id TEXT,
+                seq INTEGER
             );
             CREATE INDEX IF NOT EXISTS actions_month ON actions(month);
             CREATE TABLE IF NOT EXISTS receipts (
@@ -716,9 +907,19 @@ class Store:
                 db.execute("ALTER TABLE actions ADD COLUMN actor TEXT")
             if "idempotency_key" not in cols:
                 db.execute("ALTER TABLE actions ADD COLUMN idempotency_key TEXT")
+            if "call_id" not in cols:
+                db.execute("ALTER TABLE actions ADD COLUMN call_id TEXT")
+            if "causal_parent_id" not in cols:
+                db.execute("ALTER TABLE actions ADD COLUMN causal_parent_id TEXT")
+            if "seq" not in cols:
+                db.execute("ALTER TABLE actions ADD COLUMN seq INTEGER")
             db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS actions_idempotency_key ON actions(idempotency_key) "
                 "WHERE idempotency_key IS NOT NULL"
+            )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS actions_call_id ON actions(call_id) "
+                "WHERE call_id IS NOT NULL"
             )
         try:
             os.chmod(self.db, 0o600)
@@ -731,6 +932,7 @@ class Store:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA busy_timeout=15000")
+        db.execute("PRAGMA synchronous=FULL")
         try:
             with db:
                 yield db
@@ -957,6 +1159,8 @@ class Store:
             time.sleep(min(remaining, 0.05))
 
     def validate(self, req):
+        if isinstance(req, dict) and ("invalid_tool_calls" in req or "parse_error" in req):
+            raise ServiceError(400, "invalid_tool_call")
         required = {"action_id", "workflow", "record_id", "expected"}
         optional = {
             "delegation",
@@ -965,6 +1169,11 @@ class Store:
             "required_fields",
             "expected_min_version",
             "expected_attempt_count",
+            "claimed_args",
+            "expected_artifacts",
+            "call_id",
+            "causal_parent_id",
+            "expected_seq",
         }
         if not isinstance(req, dict) or not required.issubset(req) or not set(req).issubset(required | optional):
             raise ServiceError(400, "invalid_request")
@@ -982,6 +1191,22 @@ class Store:
             ikey = req["idempotency_key"]
             if not isinstance(ikey, str) or not ID.fullmatch(ikey):
                 raise ServiceError(400, "invalid_idempotency_key")
+        if "call_id" in req:
+            cid = req["call_id"]
+            if not isinstance(cid, str) or not ID.fullmatch(cid):
+                raise ServiceError(400, "invalid_call_id")
+        if "causal_parent_id" in req:
+            pid = req["causal_parent_id"]
+            if not isinstance(pid, str) or not ID.fullmatch(pid):
+                raise ServiceError(400, "invalid_causal_parent_id")
+        if "expected_seq" in req:
+            es = req["expected_seq"]
+            if type(es) is not int or es < 0:
+                raise ServiceError(400, "invalid_expected_seq")
+        if "claimed_args" in req and not isinstance(req["claimed_args"], dict):
+            raise ServiceError(400, "invalid_claimed_args")
+        if "expected_artifacts" in req and _normalize_artifacts(req["expected_artifacts"]) is None:
+            raise ServiceError(400, "invalid_expected_artifacts")
         if "required_fields" in req:
             rf = req["required_fields"]
             if not isinstance(rf, list) or not all(_is_valid_field_or_pointer(item) for item in rf):
@@ -1068,6 +1293,9 @@ class Store:
         del_env = req.get("delegation") if isinstance(req.get("delegation"), dict) else None
         req_actor = del_env.get("actor") if del_env and isinstance(del_env.get("actor"), str) else None
         req_ikey = req.get("idempotency_key")
+        req_call_id = req.get("call_id")
+        req_parent_id = req.get("causal_parent_id")
+        req_seq = req.get("expected_seq")
         wait_deadline = time.monotonic() + INFLIGHT_WAIT_SECONDS
 
         while True:
@@ -1120,15 +1348,48 @@ class Store:
                                 if dup_key["tenant_id"] is not None and dup_key["tenant_id"] != req_tenant:
                                     raise ServiceError(403, "cross_tenant_idempotency_key")
                                 raise ServiceError(409, "idempotency_key_conflict")
+                        if req_call_id is not None:
+                            dup_call = db.execute(
+                                "SELECT action_id, tenant_id FROM actions WHERE call_id=?",
+                                (req_call_id,),
+                            ).fetchone()
+                            if dup_call is not None:
+                                if dup_call["tenant_id"] is not None and dup_call["tenant_id"] != req_tenant:
+                                    raise ServiceError(403, "cross_tenant_call_id")
+                                raise ServiceError(409, "duplicate_call_id")
+                        if req_parent_id is not None:
+                            parent_row = db.execute(
+                                "SELECT action_id, tenant_id, seq FROM actions WHERE action_id=?",
+                                (req_parent_id,),
+                            ).fetchone()
+                            if parent_row is None:
+                                raise ServiceError(409, "causal_parent_missing")
+                            if parent_row["tenant_id"] is not None and parent_row["tenant_id"] != req_tenant:
+                                raise ServiceError(403, "cross_tenant_causal_parent")
+                            if req_seq is not None and parent_row["seq"] is not None and req_seq <= parent_row["seq"]:
+                                raise ServiceError(409, "sequence_regression")
+                        elif req_seq is not None:
+                            if req_tenant is not None:
+                                max_row = db.execute(
+                                    "SELECT MAX(seq) AS max_seq FROM actions WHERE tenant_id=?",
+                                    (req_tenant,),
+                                ).fetchone()
+                            else:
+                                max_row = db.execute(
+                                    "SELECT MAX(seq) AS max_seq FROM actions WHERE tenant_id IS NULL"
+                                ).fetchone()
+                            max_seq = max_row["max_seq"] if max_row else None
+                            if max_seq is not None and req_seq < max_seq:
+                                raise ServiceError(409, "sequence_regression")
                         usage = self.usage(db)
                         if usage["limit_reached"]:
                             raise ServiceError(429, "monthly_action_limit_reached")
                         self._assert_active_key_usable_locked()
                         lease_token = secrets.token_hex(16)
                         db.execute(
-                            "INSERT INTO actions (action_id, fingerprint, request, month, created, state, reserved_attempts, lease_token, lease_expires, tenant_id, actor, idempotency_key) "
-                            "VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?)",
-                            (req["action_id"], fingerprint, canonical(req).decode(), usage["month_utc"], ts_iso, lease_token, lease_exp, req_tenant, req_actor, req_ikey),
+                            "INSERT INTO actions (action_id, fingerprint, request, month, created, state, reserved_attempts, lease_token, lease_expires, tenant_id, actor, idempotency_key, call_id, causal_parent_id, seq) "
+                            "VALUES (?, ?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (req["action_id"], fingerprint, canonical(req).decode(), usage["month_utc"], ts_iso, lease_token, lease_exp, req_tenant, req_actor, req_ikey, req_call_id, req_parent_id, req_seq),
                         )
                         return {"done": False, "req": req, "wf": wf, "lease_token": lease_token}
 
@@ -1285,6 +1546,8 @@ class Store:
                     required_fields=active_req.get("required_fields"),
                     expected_min_version=active_req.get("expected_min_version"),
                     expected_attempt_count=active_req.get("expected_attempt_count"),
+                    claimed_args=active_req.get("claimed_args"),
+                    expected_artifacts=active_req.get("expected_artifacts"),
                 )
 
             if _before_finalize is not None:

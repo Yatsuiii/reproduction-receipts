@@ -437,6 +437,124 @@ class PQServiceTests(unittest.TestCase):
         self.assertEqual(part_rec["status"], "mismatch")
         self.assertEqual(part_rec["verdict_class"], "MISMATCH")
 
+    def test_v3_operational_guards_durability_causal_and_http_errors(self):
+        import urllib.error
+        from io import BytesIO
+
+        # 1. PRAGMA synchronous == FULL (2)
+        with self.s.connect() as db:
+            sync_mode = db.execute("PRAGMA synchronous").fetchone()[0]
+        self.assertEqual(sync_mode, 2)
+
+        # 2. Setup workflow with args_pointer, artifacts_pointer, field_types
+        good_sha = "a" * 64
+        bad_sha = "b" * 64
+        data_file = self.home / "v3-ops.json"
+        data_file.write_text(json.dumps({
+            "rec-ok": {
+                "status": "done",
+                "count": 2,
+                "args": {"tier": "pro", "qty": 1},
+                "artifacts": {"report.pdf": good_sha},
+            },
+            "rec-badtype": {
+                "status": "done",
+                "count": "2",
+                "args": {"tier": "pro", "qty": 1},
+                "artifacts": {"report.pdf": good_sha},
+            },
+            "rec-badart": {
+                "status": "done",
+                "count": 2,
+                "args": {"tier": "pro", "qty": 1},
+                "artifacts": {"report.pdf": bad_sha},
+            },
+        }))
+        cfg = json.loads((self.home / "config.json").read_text())
+        cfg["workflows"]["v3_wf"] = {
+            "source": {"kind": "snapshot", "file": "v3-ops.json"},
+            "args_pointer": "/args",
+            "artifacts_pointer": "/artifacts",
+            "field_types": {"status": "non_empty", "count": "int"},
+            "fields": {
+                "status": {"pointer": "/status", "equals": "done"},
+                "count": {"pointer": "/count"},
+            },
+        }
+        (self.home / "config.json").write_text(json.dumps(cfg))
+        s = Store(self.home, clock=lambda: self.now)
+
+        # Clean v3 action with call_id + seq=1
+        r_ok = s.run({
+            "action_id": "v3-1", "workflow": "v3_wf", "record_id": "rec-ok",
+            "expected": {"count": 2},
+            "claimed_args": {"tier": "pro", "qty": 1},
+            "expected_artifacts": {"report.pdf": good_sha},
+            "call_id": "cid-1", "expected_seq": 1,
+        })["receipt"]
+        self.assertEqual(r_ok["status"], "match")
+
+        # Args divergence caught
+        r_args = s.run({
+            "action_id": "v3-args", "workflow": "v3_wf", "record_id": "rec-ok",
+            "expected": {"count": 2},
+            "claimed_args": {"tier": "enterprise", "qty": 1},
+        })["receipt"]
+        self.assertEqual(r_args["status"], "mismatch")
+        self.assertTrue(any(c.get("reason") == "args_divergence" for c in r_args["checks"]))
+
+        # Artifact digest mismatch & missing artifact caught
+        r_art = s.run({
+            "action_id": "v3-art", "workflow": "v3_wf", "record_id": "rec-badart",
+            "expected": {"count": 2},
+            "expected_artifacts": {"report.pdf": good_sha, "missing.csv": None},
+        })["receipt"]
+        self.assertEqual(r_art["status"], "mismatch")
+        reasons = {c.get("reason") for c in r_art["checks"]}
+        self.assertIn("artifact_digest_mismatch", reasons)
+        self.assertIn("artifact_missing", reasons)
+
+        # field_types catches stringified int
+        r_ft = s.run({
+            "action_id": "v3-ft", "workflow": "v3_wf", "record_id": "rec-badtype",
+            "expected": {"count": "2"},
+        })["receipt"]
+        self.assertEqual(r_ft["status"], "mismatch")
+        self.assertTrue(any(c.get("reason") == "schema_type_mismatch" for c in r_ft["checks"]))
+
+        # Malformed invalid_tool_calls rejected with HTTP 400 invalid_tool_call
+        client = TestClient(create_app(self.home, clock=lambda: self.now))
+        bad_tc = client.post(
+            "/api/checks",
+            headers=self.submit,
+            json={"action_id": "bad-tc", "workflow": "v3_wf", "record_id": "rec-ok", "expected": {"count": 2}, "invalid_tool_calls": ["oops"]},
+        )
+        self.assertEqual(bad_tc.status_code, 400)
+        self.assertEqual(bad_tc.json()["error"], "invalid_tool_call")
+
+        # Duplicate call_id, missing parent, and sequence regression rejected
+        with self.assertRaises(ServiceError) as e_dup:
+            s.run({"action_id": "v3-dup-cid", "workflow": "v3_wf", "record_id": "rec-ok", "expected": {"count": 2}, "call_id": "cid-1"})
+        self.assertEqual(e_dup.exception.code, "duplicate_call_id")
+
+        with self.assertRaises(ServiceError) as e_mp:
+            s.run({"action_id": "v3-mp", "workflow": "v3_wf", "record_id": "rec-ok", "expected": {"count": 2}, "causal_parent_id": "no-such-parent"})
+        self.assertEqual(e_mp.exception.code, "causal_parent_missing")
+
+        with self.assertRaises(ServiceError) as e_seq:
+            s.run({"action_id": "v3-seq", "workflow": "v3_wf", "record_id": "rec-ok", "expected": {"count": 2}, "causal_parent_id": "v3-1", "expected_seq": 1})
+        self.assertEqual(e_seq.exception.code, "sequence_regression")
+
+        # Upstream HTTP 429, 502/503/504, 401/403 preserved as honest UNKNOWN without downgrade
+        for http_code, expected_reason in [(429, "upstream_rate_limited"), (503, "upstream_transient_5xx"), (403, "source_auth_error")]:
+            err = urllib.error.HTTPError("https://example.test/r", http_code, "err", {}, BytesIO(b""))
+            with patch("agent_receipts.selfhost.read_source", side_effect=err):
+                r_err = s.run({"action_id": f"v3-http-{http_code}", "workflow": "v3_wf", "record_id": "rec-ok", "expected": {"count": 2}})["receipt"]
+            self.assertEqual(r_err["status"], "inconclusive")
+            self.assertEqual(r_err["verdict_class"], "UNKNOWN")
+            self.assertEqual(r_err["checks"][0]["reason"], expected_reason)
+            self.assertEqual(r_err["checks"][0]["http_status"], http_code)
+
 
 if __name__ == "__main__":
     unittest.main()

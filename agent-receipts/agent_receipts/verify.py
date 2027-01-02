@@ -36,7 +36,7 @@ FAILURES = (
     "anchor_mismatch", "anchor_missing", "anchor_malformed", "anchor_untrusted_log",
     "anchor_set_invalid", "anchor_inclusion_invalid", "anchor_checkpoint_invalid",
     "anchor_key_mismatch", "anchor_bad_signature", "anchor_late", "unsupported_crypto",
-    "legacy_disallowed",
+    "legacy_disallowed", "duplicate_call_id",
 )
 WARNINGS = ("stale",)
 UNKNOWN_ONLY_FAILURES = frozenset(("anchor_missing", "unsupported_crypto"))
@@ -249,6 +249,7 @@ def verify(
                 report.add("untrusted_key", first_ln, first["seq"], "pinned key, key_id, purpose, or algorithm does not match")
 
     prev_rec, prev_ln, prev_t = None, None, None
+    seen_call_ids: set[str] = set()
     for idx, (ln, r) in enumerate(rows):
         if r is None:                       # a malformed line breaks the chain for the next record
             prev_rec = None
@@ -286,6 +287,12 @@ def verify(
             report.add("clock_backwards", ln, seq, f"t {r['t']} is earlier than the record before ({prev_t})")
         if r["type"] == "call":
             report.calls += 1
+            cid = r.get("call_id")
+            if isinstance(cid, str) and cid:
+                if cid in seen_call_ids:
+                    report.add("duplicate_call_id", ln, seq, f"duplicate call_id {cid!r}")
+                else:
+                    seen_call_ids.add(cid)
             if r["t_start"] > r["t"]:
                 report.add("clock_backwards", ln, seq, "t_start is after t")
             if r.get("args") is not None and sha256_json(r["args"]) != r["args_sha256"]:

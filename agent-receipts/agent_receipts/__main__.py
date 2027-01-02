@@ -206,14 +206,12 @@ def cmd_checkpoint(a) -> int:
 
 
 def cmd_check_calls(a) -> int:
-    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
     from . import callcheck as cc
     from .recorder import Recorder
     try:
         if not (a.bookings or a.crm):
             raise cc.BadInput("pass --bookings, --crm or both")
-        tz = ZoneInfo(a.tz)
+        tz = cc.resolve_tz(a.tz)
         columns = dict(c.split("=", 1) for c in a.column)
         if set(columns) - set(cc.COLUMNS):
             raise cc.BadInput(f"--column takes {', '.join(cc.COLUMNS)}")
@@ -230,7 +228,7 @@ def cmd_check_calls(a) -> int:
             hashes = {Path(f).name: _sha256(Path(f)) for f in files}
             with Recorder(a.receipt, signer=Signer.from_file(a.sign), actor=a.actor) as rec:
                 rec.call("check_calls", lambda **_: kept, {"files": hashes, "tz": a.tz})
-    except (cc.BadInput, ZoneInfoNotFoundError, OSError, ValueError, PQUnavailable) as e:
+    except (cc.BadInput, OSError, ValueError, PQUnavailable) as e:
         print(f"cannot compare: {e}", file=sys.stderr)
         return 2
     print(json.dumps(results, indent=1) if a.json else cc.report(results))
