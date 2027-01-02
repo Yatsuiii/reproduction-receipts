@@ -1,8 +1,8 @@
-# Agent Receipts | customer-hosted self-hosted verifier (`0.1.0`)
+# Agent Receipts | customer-hosted self-hosted verifier (`0.2.0rc1`)
 
 This adds independent outcome verification and pre-execution delegation checks to the Agent Receipts signing SDK (`agent-receipts/1` ML-DSA-65 default, with legacy `agent-receipts/0` Ed25519 read/verify compatibility). It runs inside your own machine or private server. It compares an approved business action with a separately obtained record (a local snapshot or an administrator-configured read-only HTTP endpoint), signs the result with **FIPS 204 ML-DSA-65** by default (or opt-in ML-DSA-87 for root authority keys), keeps a local SQLite history, and shows exceptions. It never executes or retries the underlying business operation.
 
-**Status and trust boundaries:** pilot/self-hosted software (`0.1.0`). Local HTTP/API, crash-safe concurrency, verifier regression fixes, active-key revocation enforcement, and persistence are covered by unit tests; the Docker image must be built and smoke-tested on a container-capable host before container rollout. Production vendor adapters, SSO, role-specific per-workflow access, backup/restore automation, retention automation, signed commercial licenses, and high availability are not shipped. This does not claim regulatory compliance or accredited certification.
+**Status and trust boundaries:** pilot/self-hosted software (`0.2.0rc1`). Local HTTP/API, crash-safe concurrency, verifier regression fixes, active-key revocation enforcement, and persistence are covered by unit tests; the Docker image must be built and smoke-tested on a container-capable host before container rollout. Production vendor adapters, SSO, role-specific per-workflow access, backup/restore automation, retention automation, signed commercial licenses, and high availability are not shipped. This does not claim regulatory compliance or accredited certification.
 
 **Honest cryptographic and component boundaries:**
 - **Formats:** Default operational outputs use `agent-receipts/outcome-v2` and `agent-receipts/revocations-v2` signed with ML-DSA-65 (`ark2_<32-hex>` compact `key_id`, no embedded public keys, canonical unpadded base64url signatures, FIPS 204 context purpose binding). Multi-key rotation and revocation use `agent-receipts/keyring-v1`. Historical legacy `agent-receipts/0`, `outcome-v1`, and `revocations-v1` (Ed25519) remain verifiable only when explicitly allowed.
@@ -18,7 +18,7 @@ From a built wheel:
 ```sh
 python -m venv .venv
 . .venv/bin/activate
-pip install 'agent_receipts-0.1.0-py3-none-any.whl[selfhost]'
+pip install 'agent_receipts-0.2.0rc1-py3-none-any.whl[selfhost]'
 ```
 
 Or from the `agent-receipts` source directory:
@@ -104,7 +104,7 @@ Operational fault coverage and explicit abstention (`status: "inconclusive"`, `v
 - **Partial readback and `required_fields`:** Missing or `null` values for any configured field (unless `"allow_null": true` or `"equals": null`) or any `required_fields` entry (workflow-level or request-level) return `UNKNOWN` (`partial_readback_missing_field`, `partial_readback_null_field`, `required_field_missing`, `required_field_null`).
 - **`strict_fields: true`:** Also abstains (`UNKNOWN`, `unconfigured_record_field`) if the authoritative destination record contains extra fields not covered by `fields`, `version_pointer`, `attempt_count_pointer`, or `ignored_fields` (closing the unconfigured sub-field blind spot such as `cancel_reason`).
 - **Source failures and timeouts:** Timeouts return `UNKNOWN` (`source_timeout`); unreadable sources, redirects, or missing records return `UNKNOWN` (`source_unavailable` / `record_not_found`).
-- **Version monotonicity / stale readback:** Supply optional `expected_min_version` (integer or timezone-aware ISO-8601 timestamp) with workflow `version_pointer`. If the authoritative readback returns an older version, the service abstains with `UNKNOWN` (`stale_readback`).
+- **Version monotonicity / stale readback:** Supply optional `expected_min_version` (integer or timezone-aware ISO-8601 timestamp) with workflow `version_pointer`. If the authoritative readback returns an older version, the service returns `mismatch` (`version_regression`).
 - **Duplicate retries / non-idempotent side effects:** Optional `idempotency_key` rejects reuse across a different `action_id` with HTTP `409` (`idempotency_key_conflict`). Optional workflow `attempt_count_pointer` (with optional request `expected_attempt_count`, default `1`) flags extra side effects as `mismatch` (`duplicate_side_effect_detected`).
 
 The REST reader makes **GET only** requests to the admin-defined destination, refuses redirects, allows plain HTTP only on loopback, limits responses to 4 MiB, and defaults to a 5-second socket timeout (configurable up to 30 seconds).

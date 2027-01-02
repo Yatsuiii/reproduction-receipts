@@ -19,7 +19,7 @@ from .recorder import FORMAT, Fenced, Recorder, Signer, seal, to_json
 from .tools import receipted
 from .verify import Report, ReplayReport, areplay, replay, stale_calls, verify
 
-__version__ = "0.1.0"
+__version__ = "0.2.0rc1"
 __all__ = [
     "receipted", "Recorder", "Signer", "Fenced", "verify", "replay", "areplay", "seal",
     "record_hash", "canonical", "sha256_json", "stale_calls", "to_json", "Report", "ReplayReport",
